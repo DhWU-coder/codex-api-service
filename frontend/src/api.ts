@@ -110,7 +110,7 @@ export async function fetchAdminHealth(apiKey: string): Promise<AdminHealth> {
   return (await response.json()) as AdminHealth;
 }
 
-// 读取 Codex CLI 动态模型目录；force=true 时让后端强制刷新 CLI。
+// 读取当前可调度的模型目录，强制刷新时重新查询各账号。
 export async function fetchAdminModels(apiKey: string, force = false): Promise<AdminModelCatalog> {
   const path = force ? "/admin/models?refresh=true" : "/admin/models";
   const response = await fetch(path, {
@@ -150,6 +150,18 @@ export async function fetchOAuthAccounts(apiKey: string): Promise<OAuthAccountsS
   const response = await fetch("/admin/oauth/accounts", { headers: buildAuthHeaders(apiKey) });
   if (!response.ok) {
     throw new Error(`OAuth 账号读取失败：${await responseErrorMessage(response)}`);
+  }
+  return (await response.json()) as OAuthAccountsSnapshot;
+}
+
+// 只刷新目标账号的模型，避免同时触发额度查询。
+export async function refreshAccountModels(apiKey: string, key: string): Promise<OAuthAccountsSnapshot> {
+  const response = await fetch(`/admin/oauth/accounts/${encodeURIComponent(key)}/models/refresh`, {
+    method: "POST",
+    headers: buildAuthHeaders(apiKey)
+  });
+  if (!response.ok) {
+    throw new Error(`模型刷新失败：${await responseErrorMessage(response)}`);
   }
   return (await response.json()) as OAuthAccountsSnapshot;
 }

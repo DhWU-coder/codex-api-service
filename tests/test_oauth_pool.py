@@ -9,9 +9,19 @@ from codex_api_service.codex_client import CodexHTTPStatusError
 import codex_api_service.oauth_pool as oauth_pool_module
 from codex_api_service.auth import CodexAuth, CodexCredentials, OAuthLoginRequired
 from codex_api_service.config import AppConfig, AuthConfig
+from codex_api_service.model_catalog import ModelCatalogEntry
 from codex_api_service.oauth_accounts import OAuthAccountRecord
 from codex_api_service.oauth_pool import AccountRuntime, OAuthAccountPool
 from codex_api_service.oauth_scheduler import BoundAccountUnavailable, NoAvailableOAuthAccounts
+
+
+@pytest.fixture(autouse=True)
+def local_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """原有池测试只模拟授权和额度，提供独立的本地目录避免访问真实服务。"""
+    async def models(_url: str, _access: str) -> tuple[ModelCatalogEntry, ...]:
+        return (ModelCatalogEntry("test", "测试"), ModelCatalogEntry("gpt-5.5", "GPT-5.5"))
+
+    monkeypatch.setattr(oauth_pool_module, "fetch_account_models", models)
 
 
 class SuccessfulAccountClient:

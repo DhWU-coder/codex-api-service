@@ -145,7 +145,7 @@ def load_config(
         )
     )
 
-    # available_models 默认至少包含 default_model，保证 /v1/models 有可用模型。
+    # 兼容单客户端的配置目录，账号池模式只公布实际查询到的模型。
     default_model = str(_nested_get(raw_config, ["codex", "default_model"], "gpt-5.5"))
     configured_models = _nested_get(raw_config, ["codex", "available_models"], None)
     available_models = _normalize_models(configured_models, default_model)

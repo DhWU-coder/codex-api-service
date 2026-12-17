@@ -11,14 +11,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .account_models import AccountModels, fetch_account_models
 from .auth import OAuthLoginRequired, credentials_expired_or_near
 from .codex_client import CodexClient, CodexHTTPStatusError, _codex_client_version
 from .codex_usage import CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot
 from .config import AppConfig
+from .model_catalog import ModelCatalogEntry, ModelCatalogSnapshot
 from .oauth_accounts import OAuthAccountRecord, OAuthAccountStore
 from .oauth_credentials import AccountPoolAuth
 from .oauth_login import OAuthLoginManager
-from .oauth_scheduler import AccountCandidate, BoundAccountUnavailable, NoAvailableOAuthAccounts, OAuthScheduler
+from .oauth_scheduler import (
+    AccountCandidate, AccountLease, BoundAccountUnavailable, ModelCatalogUnavailable, ModelNotSupported,
+    NoAvailableOAuthAccounts, OAuthScheduler,
+)
 from .oauth_sync import OAuthSyncService
 from .response_bindings import ResponseBindingStore
 
@@ -60,6 +65,7 @@ class AccountRuntime:
     credentials_fingerprint: str | None = field(default=None, repr=False)
     auth_generation: int = 0
     reset_usage_session: bool = False
+    models: AccountModels = field(default_factory=AccountModels)
 
 
 class OAuthAccountPool:
@@ -84,6 +90,8 @@ class OAuthAccountPool:
         self._usage_sessions: dict[str, CodexUsageSession] = {}
         # 同账号自动与手动刷新共享任务，避免在会话锁前堆积无限等待者。
         self._refresh_tasks: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
+        # 模型查询单独合并并发，不与额度读取共用超时或错误状态。
+        self._model_tasks: dict[str, asyncio.Task[None]] = {}
         # ContextVar 让同一账户池处理并发请求时，各请求读取到自己的账户信息。
         self._request_account: ContextVar[dict[str, str] | None] = ContextVar(
             f"oauth_request_account_{id(self)}",
@@ -103,14 +111,16 @@ class OAuthAccountPool:
             self._background_task = asyncio.create_task(self._background_loop())
             for key in self.runtimes:
                 self._start_account_refresh(key)
+            self._start_due_models()
 
     async def close(self) -> None:
         """停止后台任务、额度会话和本地状态库。"""
         if self._background_task is not None:
             self._background_task.cancel()
             await asyncio.gather(self._background_task, return_exceptions=True)
-        tasks = list(self._refresh_tasks.values())
+        tasks = [*self._refresh_tasks.values(), *self._model_tasks.values()]
         self._refresh_tasks.clear()
+        self._model_tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
@@ -122,20 +132,181 @@ class OAuthAccountPool:
             await asyncio.gather(*(self._close_usage_session(session) for session in sessions), return_exceptions=True)
         self.bindings.close()
 
+    def _start_model_refresh(self, key: str) -> asyncio.Task[None]:
+        """同一账号只保留一个查询任务，切换授权时在任务内丢弃旧结果。"""
+        task = self._model_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(self._refresh_models(key))
+            self._model_tasks[key] = task
+        return task
+
+    def _start_due_models(self) -> None:
+        """后台只轮询启用且已有授权的账号，手动刷新也可查看已停用账号。"""
+        now = time.time()
+        for key, runtime in self.runtimes.items():
+            if runtime.record.enabled and runtime.credentials_fingerprint and runtime.models.next_refresh_at <= now:
+                self._start_model_refresh(key)
+
+    async def _refresh_models(self, key: str) -> None:
+        """按当前授权读取，只有授权刷新明确失效时才切换来源。"""
+        runtime = self.runtimes.get(key)
+        if runtime is None:
+            return
+        for _attempt in range(5):
+            if not self._check_account_credentials(runtime):
+                return
+            models = runtime.models
+            authorizations = self.store.authorizations(key)
+            selected = authorizations.select()
+            if selected is None or selected.fingerprint != runtime.credentials_fingerprint:
+                continue
+            try:
+                if credentials_expired_or_near(selected.credentials):
+                    # 原生额度会话可能正在轮换同一凭据，等它结束后再决定是否还要刷新。
+                    usage_task = self._refresh_tasks.get(key)
+                    if usage_task and not usage_task.done():
+                        await asyncio.wait({usage_task})
+                        continue
+                    try:
+                        refreshed = await asyncio.to_thread(runtime.client.auth.refresh_selected, selected)
+                        if self.runtimes.get(key) is not runtime:
+                            return
+                        authorizations.save_refreshed(selected, refreshed)
+                    except OAuthLoginRequired as error:
+                        if not self._reject_authorization(runtime, error, selected.fingerprint):
+                            return
+                    # 重新选择授权，避免在刷新期间覆盖并发登录的目录。
+                    self._check_account_credentials(runtime)
+                    self._update_scheduler()
+                    continue
+                async with asyncio.timeout(10):
+                    entries = await fetch_account_models(self.config.codex.responses_url, selected.credentials.access)
+            except Exception:
+                # 原始网络错误或响应可能携带敏感信息，不写到账号快照或日志。
+                entries = None
+            if self.runtimes.get(key) is not runtime or not self._check_account_credentials(runtime):
+                return
+            if models is not runtime.models:
+                continue
+            if entries is None:
+                models.mark_failed()
+            else:
+                models.update(entries)
+            self._update_scheduler()
+            return
+        # 授权频繁变化时退避，避免每次调用都重新发起查询。
+        runtime.models.mark_failed()
+        self._update_scheduler()
+
+    async def refresh_models(self, key: str) -> dict[str, Any]:
+        """手动刷新只查询选中账号，返回与轮询相同的安全快照。"""
+        self._rebuild_runtimes()
+        if key not in self.runtimes:
+            raise KeyError(key)
+        task = self._start_model_refresh(key)
+        await asyncio.wait({task})
+        if task.cancelled() or key not in self.runtimes:
+            raise KeyError(key)
+        task.result()
+        return self.snapshot()
+
+    async def _prepare_models(
+        self, *, refresh: bool = False, bound: str | None = None,
+        model: str | None = None, attempted: set[str] | None = None,
+    ) -> None:
+        """发现接口等待完整目录，推理只等到有一个匹配账号，其他查询继续在后台运行。"""
+        now = time.time()
+        keys = self._available_keys() - (attempted or set())
+        if bound is not None:
+            keys &= {bound}
+        pending = set()
+        for key in keys:
+            models = self.runtimes[key].models
+            if refresh or (models.available(now) is None and models.next_refresh_at <= now):
+                pending.add(self._start_model_refresh(key))
+        while pending:
+            if model and any(
+                self.runtimes[key].models.supports(model, time.time()) for key in keys & self._available_keys()
+            ):
+                return
+            # wait 不传播调用方取消，账号删除也只取消自己的目录任务。
+            _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+
+    async def model_catalog(self, *, refresh: bool = False) -> ModelCatalogSnapshot:
+        """只汇总可调度账号的模型，配置的旧默认值不能把不支持的模型加回来。"""
+        await self.ensure_initialized()
+        self._rebuild_runtimes()
+        await self._prepare_models(refresh=refresh)
+        entries: dict[str, ModelCatalogEntry] = {}
+        stale = False
+        now = time.time()
+        for key in sorted(self._available_keys()):
+            models = self.runtimes[key].models
+            available = models.available(now)
+            stale |= models.failed or available is None
+            for entry in available or ():
+                entries.setdefault(entry.id, entry)
+        default = self.config.codex.default_model
+        ordered = sorted(entries.values(), key=lambda entry: entry.id != default)
+        return ModelCatalogSnapshot(
+            models=tuple(ordered),
+            effective_default_model=ordered[0].id if ordered else "",
+            source="accounts",
+            cache_state="stale" if stale else "fresh",
+            warning="部分账号的模型目录暂不可用，已保留最近查询结果" if stale else None,
+        )
+
+    async def _acquire_for_model(
+        self, model: str | None, bound: str | None, attempted: set[str], last_error: Exception | None,
+    ) -> AccountLease:
+        """先检查当前模型候选，重试耗尽时保留真正的上游错误。"""
+        if model:
+            await self._prepare_models(bound=bound, model=model, attempted=attempted)
+        try:
+            return await self.scheduler.acquire(
+                bound_account_key=bound, excluded_account_keys=attempted, model=model,
+            )
+        except ModelNotSupported:
+            if isinstance(last_error, ModelCatalogUnavailable):
+                raise last_error
+            if isinstance(last_error, CodexHTTPStatusError) and (
+                last_error.error_code == "model_not_found" or last_error.status_code == 429
+            ):
+                raise last_error
+            raise
+
+    def _reject_model(self, runtime: AccountRuntime, model: str, error: CodexHTTPStatusError) -> None:
+        """迟到的模型拒绝不能影响新登录，也不能把整个账号踢出轮换。"""
+        if self.runtimes.get(runtime.record.key) is not runtime or not self._check_account_credentials(runtime):
+            return
+        if error.credentials_fingerprint and error.credentials_fingerprint != runtime.credentials_fingerprint:
+            return
+        runtime.models.reject(model)
+        self._update_scheduler()
+
+    async def _check_backup_model(self, runtime: AccountRuntime, model: str | None) -> None:
+        """切换到备用授权后先查它自己的目录，不能沿用旧授权的模型权限。"""
+        if not model:
+            return
+        await self._prepare_models(bound=runtime.record.key)
+        supported = runtime.models.supports(model, time.time())
+        if supported is None:
+            raise ModelCatalogUnavailable("备用授权的模型目录暂不可用，请稍后重试")
+        if not supported:
+            raise ModelNotSupported(f"备用授权不支持模型 {model}")
+
     async def create_response(self, payload: dict[str, Any]) -> dict[str, Any]:
         """为非流式请求选择账号并聚合响应。"""
         self._request_account.set(None)
         await self.ensure_initialized()
         self._rebuild_runtimes()
         bound = self._bound_account(payload)
+        model = payload.get("model")
         upstream_payload = self._upstream_payload(payload)
         attempted: set[str] = set()
         last_error: Exception | None = None
         while bound is not None or bool(self._available_keys() - attempted):
-            lease = await self.scheduler.acquire(
-                bound_account_key=bound,
-                excluded_account_keys=attempted,
-            )
+            lease = await self._acquire_for_model(model, bound, attempted, last_error)
             attempted.add(lease.account_key)
             runtime = self.runtimes[lease.account_key]
             self._set_request_account(runtime.record)
@@ -143,12 +314,21 @@ class OAuthAccountPool:
                 response = await self._create_with_authorizations(runtime, upstream_payload)
                 self._remember_response(response, runtime.record.key)
                 return response
+            except (ModelNotSupported, ModelCatalogUnavailable) as error:
+                if bound is not None:
+                    raise
+                last_error = error
             except OAuthLoginRequired as error:
                 last_error = error
                 if bound is not None:
                     raise self._bound_auth_error() from error
             except CodexHTTPStatusError as error:
                 last_error = error
+                if model and error.error_code == "model_not_found":
+                    self._reject_model(runtime, model, error)
+                    if error.emitted or bound is not None:
+                        raise
+                    continue
                 if error.status_code not in {401, 403, 429}:
                     raise
                 await self._handle_switchable_error(runtime, error)
@@ -158,7 +338,11 @@ class OAuthAccountPool:
                     raise
             finally:
                 await lease.release()
-        if isinstance(last_error, CodexHTTPStatusError) and last_error.status_code == 429:
+        if isinstance(last_error, (ModelNotSupported, ModelCatalogUnavailable)):
+            raise last_error
+        if isinstance(last_error, CodexHTTPStatusError) and (
+            last_error.status_code == 429 or last_error.error_code == "model_not_found"
+        ):
             raise last_error
         raise NoAvailableOAuthAccounts("没有可用的 OAuth 账号，请检查账号登录状态、启用状态和额度") from last_error
 
@@ -168,11 +352,12 @@ class OAuthAccountPool:
         await self.ensure_initialized()
         self._rebuild_runtimes()
         bound = self._bound_account(payload)
+        model = payload.get("model")
         upstream_payload = self._upstream_payload(payload)
         attempted: set[str] = set()
         last_error: Exception | None = None
         while bound is not None or bool(self._available_keys() - attempted):
-            lease = await self.scheduler.acquire(bound_account_key=bound, excluded_account_keys=attempted)
+            lease = await self._acquire_for_model(model, bound, attempted, last_error)
             attempted.add(lease.account_key)
             runtime = self.runtimes[lease.account_key]
             self._set_request_account(runtime.record)
@@ -185,6 +370,10 @@ class OAuthAccountPool:
                         self._remember_response(response, runtime.record.key)
                     yield event
                 return
+            except (ModelNotSupported, ModelCatalogUnavailable) as error:
+                if emitted or bound is not None:
+                    raise
+                last_error = error
             except OAuthLoginRequired as error:
                 last_error = error
                 if bound is not None:
@@ -193,6 +382,11 @@ class OAuthAccountPool:
                     raise
             except CodexHTTPStatusError as error:
                 last_error = error
+                if model and error.error_code == "model_not_found":
+                    self._reject_model(runtime, model, error)
+                    if emitted or bound is not None:
+                        raise
+                    continue
                 if error.status_code not in {401, 403, 429}:
                     raise
                 await self._handle_switchable_error(runtime, error)
@@ -202,7 +396,11 @@ class OAuthAccountPool:
                     raise
             finally:
                 await lease.release()
-        if isinstance(last_error, CodexHTTPStatusError) and last_error.status_code == 429:
+        if isinstance(last_error, (ModelNotSupported, ModelCatalogUnavailable)):
+            raise last_error
+        if isinstance(last_error, CodexHTTPStatusError) and (
+            last_error.status_code == 429 or last_error.error_code == "model_not_found"
+        ):
             raise last_error
         raise NoAvailableOAuthAccounts("没有可用的 OAuth 账号，请检查账号登录状态、启用状态和额度") from last_error
 
@@ -220,6 +418,7 @@ class OAuthAccountPool:
                 ready = self._reject_authorization(runtime, error, fingerprint)
                 if not ready or runtime.credentials_fingerprint in attempted:
                     raise
+                await self._check_backup_model(runtime, payload.get("model"))
         raise OAuthLoginRequired("OAuth authorization changed too frequently")
 
     async def _stream_with_authorizations(self, runtime: AccountRuntime, payload: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
@@ -240,12 +439,16 @@ class OAuthAccountPool:
                 ready = self._reject_authorization(runtime, error, fingerprint)
                 if emitted or not ready or runtime.credentials_fingerprint in attempted:
                     raise
+                await self._check_backup_model(runtime, payload.get("model"))
         raise OAuthLoginRequired("OAuth authorization changed too frequently")
 
     @staticmethod
     def _is_auth_failure(error: Exception) -> bool:
         """额度、服务过载和网络异常均不能消耗备用授权。"""
-        return isinstance(error, OAuthLoginRequired) or isinstance(error, CodexHTTPStatusError) and error.status_code in {401, 403}
+        return isinstance(error, OAuthLoginRequired) or (
+            isinstance(error, CodexHTTPStatusError)
+            and error.error_code != "model_not_found" and error.status_code in {401, 403}
+        )
 
     def _reject_authorization(self, runtime: AccountRuntime, error: Exception, fingerprint: str | None) -> bool:
         """拒绝实际失败来源，迟到的旧错误不能隔离当前新授权。"""
@@ -388,6 +591,11 @@ class OAuthAccountPool:
             raise KeyError(key)
         if self.store.dispatch_mode == "single" and key == self.store.single_account_key:
             raise ValueError("select another single account before deleting this account")
+        # 等待查询结束后再移除目录，迟到的结果不会写入重新添加的同名账号。
+        task = self._model_tasks.pop(key, None)
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         # app-server 仍以账号目录作为 CODEX_HOME，必须先停进程再删除凭据目录。
         session = self._usage_sessions.pop(key, None)
         if session is not None:
@@ -426,6 +634,9 @@ class OAuthAccountPool:
                     "status": runtime.status if runtime else "login_required",
                     "lastError": runtime.last_error if runtime else None,
                     "usage": runtime.usage if runtime else None,
+                    "modelCatalog": runtime.models.snapshot(
+                        refreshing=record.key in self._model_tasks and not self._model_tasks[record.key].done(),
+                    ) if runtime else None,
                     "weight": weights.get(record.key, 0.0),
                     "weightMultiplier": record.weight_multiplier,
                     "estimatedShare": weights.get(record.key, 0.0) / weight_total,
@@ -502,6 +713,7 @@ class OAuthAccountPool:
             runtime.reset_usage_session = runtime.reset_usage_session or blocked or runtime.credentials_fingerprint is not None
             runtime.credentials_fingerprint = fingerprint
             runtime.auth_generation += 1
+            runtime.models = AccountModels()
             runtime.next_refresh_at = 0
             if blocked:
                 runtime.status = "available"
@@ -511,6 +723,7 @@ class OAuthAccountPool:
     def _mark_login_required(self, runtime: AccountRuntime) -> None:
         """立即隔离认证失败账号，保留启用设置供重新登录后恢复。"""
         runtime.credentials_fingerprint = None
+        runtime.models = AccountModels()
         runtime.status = "login_required"
         runtime.last_error = "OAuth 凭据缺失或失效，请重新登录"
         runtime.auth_generation += 1
@@ -564,6 +777,7 @@ class OAuthAccountPool:
                 due = [key for key, runtime in self.runtimes.items() if runtime.next_refresh_at <= now]
                 for key in due:
                     self._start_account_refresh(key)
+                self._start_due_models()
         except asyncio.CancelledError:
             return
 
@@ -593,6 +807,7 @@ class OAuthAccountPool:
                     status=runtime.status,
                     max_concurrency=runtime.record.max_concurrency,
                     weight_multiplier=runtime.record.weight_multiplier,
+                    models=runtime.models,
                 )
             )
         return candidates

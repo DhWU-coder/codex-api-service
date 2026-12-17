@@ -15,8 +15,18 @@ from codex_api_service.auth import CodexAuth, CodexCredentials
 from codex_api_service.codex_client import CodexHTTPStatusError
 from codex_api_service.codex_usage import CodexUsageAuthError
 from codex_api_service.config import AppConfig, AuthConfig
+from codex_api_service.model_catalog import ModelCatalogEntry
 from codex_api_service.oauth_pool import OAuthAccountPool
 from codex_api_service.oauth_scheduler import BoundAccountUnavailable, NoAvailableOAuthAccounts
+
+
+@pytest.fixture(autouse=True)
+def local_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """双授权场景的两份测试授权均有 test 权限，推理请求单独经过模拟上游。"""
+    async def models(_url: str, _access: str) -> tuple[ModelCatalogEntry, ...]:
+        return (ModelCatalogEntry("test", "测试"),)
+
+    monkeypatch.setattr(pool_module, "fetch_account_models", models)
 
 
 def credential(access: str, *, expires: int = 4_102_444_800_000) -> CodexCredentials:

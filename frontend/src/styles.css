@@ -1878,6 +1878,48 @@ th {
   grid-auto-rows: max-content;
 }
 
+/* 账号模型按上游顺序排列，拒绝记录与目录标签分开展示。 */
+.account-models .codex-limit-card-head,
+.account-model-summary,
+.account-model-list,
+.account-model-rejected {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.account-model-summary,
+.account-models small {
+  color: var(--page-muted);
+  font-size: 13px;
+}
+
+.account-model-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.account-model-list li,
+.account-model-rejected {
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  background: var(--pill-bg);
+}
+
+.account-models .field-error,
+.account-model-rejected {
+  color: var(--danger-text);
+}
+
+.account-model-rejected {
+  background: var(--danger-bg);
+}
+
 /* 窄屏下侧栏改为顶部，保证移动设备可用。 */
 @media (max-width: 820px) {
   .app-shell {

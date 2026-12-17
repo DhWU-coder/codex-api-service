@@ -43,6 +43,8 @@ class CodexHTTPStatusError(RuntimeError):
         self.error_code = error_code or parsed_code
         self.error_message = error_message or parsed_message
         self.credentials_fingerprint = credentials_fingerprint
+        # 非流式接口内部也聚合 SSE，向账号池传递已开始输出的状态，防止重复执行。
+        self.emitted = False
         detail = self.error_message or _body_snippet(body)
         super().__init__(f"Codex request failed: HTTP {status_code}: {detail}")
 
@@ -122,6 +124,8 @@ class CodexClient:
                 return
             except Exception as error:
                 last_error = error
+                if emitted and isinstance(error, CodexHTTPStatusError):
+                    error.emitted = True
                 if emitted or attempt >= 2 or not _is_retryable_error(error):
                     raise
                 await asyncio.sleep(2**attempt)
@@ -418,6 +422,8 @@ def _codex_error_from_payload(
 
 def _status_code_for_error(error_type: str | None, error_code: str | None) -> int:
     """把 OpenAI 错误类型或错误码映射成兼容 HTTP 状态。"""
+    if error_code == "model_not_found":
+        return 400
     if error_type == "service_unavailable_error" or error_code == "server_is_overloaded":
         return 503
     if error_type == "rate_limit_error" or error_code in {"rate_limit_exceeded", "requests"}:
@@ -472,5 +478,5 @@ def _body_snippet(body: str, limit: int = 500) -> str:
 def _is_retryable_error(error: Exception) -> bool:
     """判断错误是否适合自动重试。"""
     if isinstance(error, CodexHTTPStatusError):
-        return error.status_code in RETRYABLE_HTTP_STATUS
+        return error.error_code != "model_not_found" and error.status_code in RETRYABLE_HTTP_STATUS
     return isinstance(error, (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError))

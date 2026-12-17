@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
 import { summarizeRequestLogs } from "./dashboard";
+import type { CodexUsageSnapshot, OAuthAccountsSnapshot } from "./types";
 
 // 管理接口的最小配置响应，保证 App 初始化时不会访问真实后端。
 const adminConfig = {
@@ -61,7 +62,7 @@ const adminModelCatalog = {
 };
 
 // 额度状态测试数据模拟 Codex usage backend 返回的脱敏摘要。
-const codexUsageStatus = {
+const codexUsageStatus: CodexUsageSnapshot = {
   planType: "pro",
   rateLimit: {
     allowed: true,
@@ -112,7 +113,7 @@ const codexUsageStatus = {
 };
 
 // OAuth 账号页测试数据覆盖权重、主额度重置时间和账号编辑操作。
-const oauthAccountsStatus = {
+const oauthAccountsStatus: OAuthAccountsSnapshot = {
   accounts: [
     {
       key: "account-a",
@@ -123,7 +124,7 @@ const oauthAccountsStatus = {
       currentConcurrency: 2,
       status: "available",
       lastError: null,
-      usage: codexUsageStatus as typeof codexUsageStatus | null,
+      usage: codexUsageStatus,
       weight: 0.00338,
       estimatedShare: 1,
       nextRefreshAt: 1783815000,
@@ -282,6 +283,9 @@ describe("App theme mode", () => {
           return new Response(JSON.stringify(oauthAccountsResponse), { status: 200 });
         }
         if (url === "/admin/oauth/accounts/refresh" && method === "POST") {
+          return new Response(JSON.stringify(oauthAccountsRefreshResponse), { status: 200 });
+        }
+        if (url === "/admin/oauth/accounts/account-a/models/refresh" && method === "POST") {
           return new Response(JSON.stringify(oauthAccountsRefreshResponse), { status: 200 });
         }
         if (url === "/admin/oauth/accounts/account-a" && method === "PATCH") {
@@ -593,6 +597,55 @@ describe("App theme mode", () => {
 
     expect(await screen.findByRole("dialog", { name: "额度详情" })).toBeTruthy();
     expect(await screen.findByText("GPT-5.3-Codex-Spark")).toBeTruthy();
+  });
+
+  it("shows cached models and refreshes only the selected account in the drawer", async () => {
+    // 目录查询异常时标注缓存，成功刷新后移除旧提示，被拒模型不能同时出现在可用列表。
+    const account = oauthAccountsStatus.accounts[0];
+    const cached = {
+      status: "unknown" as const, refreshing: false, updatedAt: 1783814500, error: "模型目录读取失败",
+      models: ["cached-sol"], rejected: []
+    };
+    oauthAccountsResponse = { ...oauthAccountsStatus, accounts: [{ ...account, modelCatalog: cached }] };
+    oauthAccountsRefreshResponse = { ...oauthAccountsStatus, accounts: [{
+      ...account, modelCatalog: {
+        ...cached, status: "ready", error: null, models: ["current-sol", "rejected-sol"],
+        rejected: [{ id: "rejected-sol", retryAt: 1783815000 }]
+      }
+    }] };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "OAuth 账号" }));
+    fireEvent.click(await screen.findByRole("button", { name: "账号 A" }));
+    const section = within(await screen.findByRole("region", { name: "账号模型" }));
+    expect(section.getByText("未知")).toBeTruthy();
+    expect(section.getByText("模型目录读取失败")).toBeTruthy();
+    expect(section.getByText("cached-sol")).toBeTruthy();
+    expect(section.getByText(/上次成功更新/)).toBeTruthy();
+    fireEvent.click(section.getByRole("button", { name: "刷新模型" }));
+    expect(await section.findByText("current-sol")).toBeTruthy();
+    expect(section.getByText("目录列出 2 个模型")).toBeTruthy();
+    expect(section.getByText(/以实际请求结果为准/)).toBeTruthy();
+    expect(section.queryByText("cached-sol")).toBeNull();
+    expect(section.queryByRole("alert")).toBeNull();
+    expect(section.getByText(/暂停至/)).toBeTruthy();
+    expect(section.getAllByRole("listitem")).toHaveLength(1);
+    expect(section.getByText("rejected-sol")).toBeTruthy();
+    expect(capturedRequests.filter((r) => r.method === "POST").map((r) => r.url)).toEqual([
+      "/admin/oauth/accounts/account-a/models/refresh"
+    ]);
+  });
+
+  it("does not send a configured default absent from the account catalog", async () => {
+    // 保留已配置的值供识别，不隐式换模型，也不能把它当成可用模型发送。
+    modelCatalogResponse = { ...adminModelCatalog, source: "accounts", models: [adminModelCatalog.models[1]] };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "聊天" }));
+    expect(await screen.findByText(/当前模型不可用/)).toBeTruthy();
+    const option = screen.getByRole("option", { name: "gpt-5.5（当前不可用）" }) as HTMLOptionElement;
+    expect(option.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(option.parentElement!, { target: { value: "gpt-5.6-mini" } });
+    expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it.each(["名称", "卡片空白区域"])("opens the selected OAuth account quota from its %s", async (entry) => {

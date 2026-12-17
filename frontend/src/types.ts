@@ -62,7 +62,7 @@ export type AdminModelCatalogEntry = {
   display_name: string;
   default_reasoning_effort: string;
   supported_reasoning_efforts: string[];
-  source: "cli" | "compatibility" | "config";
+  source: "cli" | "compatibility" | "config" | "account";
 };
 
 // 管理接口返回的动态模型目录快照。
@@ -144,6 +144,15 @@ export type CodexUsageSnapshot = {
 
 // 多 OAuth 账号页面使用的脱敏账号运行快照。
 export type OAuthAccountSnapshot = {
+  // 当前授权的目录和实际调用结果分开展示，未知时保留上次成功的快照。
+  modelCatalog?: {
+    status: "unknown" | "ready";
+    refreshing: boolean;
+    updatedAt: number;
+    error: string | null;
+    models: string[];
+    rejected: Array<{ id: string; retryAt: number }>;
+  };
   key: string;
   alias: string;
   enabled: boolean;

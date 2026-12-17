@@ -42,6 +42,7 @@ import {
   startOAuthLogin,
   fetchOAuthLoginStatus,
   parseChatStreamLine,
+  refreshAccountModels,
   refreshOAuthAccounts,
   reloadCodexAuth,
   saveAdminConfig
@@ -221,7 +222,7 @@ function buildModelOptions(
   selectedModels: string[],
   defaultEffort: string
 ): AdminModelCatalogEntry[] {
-  const entries = catalog?.models.length
+  const entries = catalog && (catalog.source === "accounts" || catalog.models.length)
     ? catalog.models
     : (config?.codex.available_models || []).map((modelId) => fallbackModelEntry(modelId, defaultEffort));
   const merged = new Map<string, AdminModelCatalogEntry>();
@@ -551,6 +552,61 @@ function formatResetTime(timestamp: number): string {
   return new Date(timestamp * 1000).toLocaleString();
 }
 
+// 账号详情单独展示上游目录与近期拒绝，刷新失败不能把旧缓存标成最新结果。
+function AccountModelList({ account, onRefresh }: {
+  account: OAuthAccountSnapshot;
+  onRefresh: () => Promise<void>;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const catalog = account.modelCatalog;
+  const refreshing = pending || catalog?.refreshing;
+  const loginRequired = account.status === "login_required" || account.status === "auth_error";
+  const rejected = catalog?.rejected || [];
+  const models = catalog?.models.filter((id) => !rejected.some((item) => item.id === id)) || [];
+  const unknown = catalog?.status !== "ready";
+  return (
+    <section className="codex-limit-card account-models" aria-label="账号模型">
+      <div className="codex-limit-card-head">
+        <h3>可用模型</h3>
+        <button type="button" className="secondary-button" disabled={refreshing || loginRequired}
+          onClick={async () => {
+            setPending(true);
+            setError("");
+            try {
+              await onRefresh();
+            } catch (caught) {
+              setError(caught instanceof Error ? caught.message : "模型刷新失败");
+            } finally {
+              setPending(false);
+            }
+          }}>
+          <RefreshCw size={15} />{refreshing ? "刷新中…" : "刷新模型"}
+        </button>
+      </div>
+      <div className="account-model-summary" role="status">
+        <strong>{unknown ? "未知" : `目录列出 ${catalog.models.length} 个模型`}</strong>
+        <span>{catalog?.updatedAt ? `上次成功更新 ${formatResetTime(catalog.updatedAt)}` : "尚未成功查询"}</span>
+      </div>
+      {!unknown ? <small>刷新只查询目录。模型能否调用以实际请求结果为准。</small> : null}
+      {loginRequired ? <small>请重新登录后查询模型。</small> : null}
+      {error || catalog?.error ? <small className="field-error" role="alert">{error || catalog?.error}</small> : null}
+      {unknown && models.length > 0 ? <small>以下为上次查询结果，当前权限待确认。</small> : null}
+      {models.length > 0 ? (
+        <ul className="account-model-list">
+          {models.map((id) => <li key={id}><code>{id}</code></li>)}
+        </ul>
+      ) : null}
+      {rejected.map((item) => (
+        <div key={item.id} className="account-model-rejected">
+          <code>{item.id}</code>
+          <span>上游拒绝调用，暂停至 {formatResetTime(item.retryAt)}</span>
+        </div>
+      ))}
+    </section>
+  );
+}
+
 function formatDisplayWeight(weight: number): string {
   // 把调度权重放大一千倍，并用普通十进制展示。
   if (weight > 0 && weight * 1000 < 0.0001) {
@@ -727,6 +783,7 @@ export function App() {
         return null;
       }
       return {
+        account,
         accountLabel: account.alias,
         planType: account.usage?.planType || "未知套餐",
         usage: account.usage
@@ -736,6 +793,7 @@ export function App() {
       return null;
     }
     return {
+      account: null,
       accountLabel: "当前 Codex 账号",
       planType: codexUsage.planType,
       usage: codexUsage
@@ -771,6 +829,11 @@ export function App() {
       setConfig(loaded);
       setConfigForm(formFromConfig(loaded));
       setModel(loaded.codex.default_model);
+      // 仅加载配置时重置聊天缺省值，避免较晚返回的模型目录覆盖用户刚切换的开关。
+      const defaults = loaded.codex.model_request_defaults?.[loaded.codex.default_model]
+        || ((loaded.codex.uses_legacy_request_defaults ?? true) ? loaded.codex : null);
+      setReasoningEffort(defaults?.reasoning_effort || "medium");
+      setFastMode(defaults?.fast_mode ?? false);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "配置读取失败");
     }
@@ -1123,11 +1186,14 @@ export function App() {
     }
   }, [messages, isStreaming]);
 
+  // 保留用户已选模型供辨认，目录变化时不静默换成其他模型发送。
+  const modelUnavailable = modelCatalog?.source === "accounts" && !modelCatalog.models.some((item) => item.id === model);
+
   // 发送聊天请求并逐块读取 SSE。
   const sendMessage = useCallback(
     async (overrideText?: string) => {
       const text = (overrideText ?? input).trim();
-      if (!text || isStreaming) {
+      if (!text || isStreaming || modelUnavailable) {
         return;
       }
 
@@ -1229,7 +1295,7 @@ export function App() {
         abortRef.current = null;
       }
     },
-    [apiKey, fastMode, input, isStreaming, loadDashboard, messages, model, reasoningEffort]
+    [apiKey, fastMode, input, isStreaming, loadDashboard, messages, model, modelUnavailable, reasoningEffort]
   );
 
   // 停止当前流式请求。
@@ -1418,6 +1484,15 @@ export function App() {
     [config, configForm?.defaultModel, model, modelCatalog]
   );
   const chatReasoningOptions = useMemo(() => reasoningOptionsFor(modelOptions, model), [model, modelOptions]);
+  // 仅在账号目录中缺失的旧选项禁用，保留旧后端的兼容行为。
+  const renderModelOption = (item: AdminModelCatalogEntry) => {
+    const missing = modelCatalog?.source === "accounts" && item.source === "config";
+    return (
+      <option key={item.id} value={item.id} disabled={missing}>
+        {item.display_name || item.id}{missing ? "（当前不可用）" : ""}
+      </option>
+    );
+  };
   const oauthLoadScale = useMemo(() => oauthAccounts ? accountLoadScale(oauthAccounts) : 5, [oauthAccounts]);
 
   // 目录或配置变化时刷新模型配置行，但保留用户尚未保存的编辑。
@@ -1425,11 +1500,7 @@ export function App() {
     if (!config || modelRequestDirtyRef.current) {
       return;
     }
-    const rows = buildModelRequestRows(modelCatalog, config);
-    setModelRequestRows(rows);
-    const defaults = requestDefaultsForModel(rows, config.codex.default_model);
-    setReasoningEffort(defaults.reasoning_effort);
-    setFastMode(defaults.fast_mode);
+    setModelRequestRows(buildModelRequestRows(modelCatalog, config));
   }, [config, modelCatalog, modelRequestDirty]);
 
   // 目录刷新后，如果当前 effort 不再被所选模型支持，自动切到该模型默认值。
@@ -1499,7 +1570,10 @@ export function App() {
             <BarChart3 size={18} />
             看板
           </button>
-          <button className={activeTab === "chat" ? "active" : ""} onClick={() => setActiveTab("chat")}>
+          <button className={activeTab === "chat" ? "active" : ""} onClick={() => {
+            setActiveTab("chat");
+            void loadModelCatalog();
+          }}>
             <MessageSquare size={18} />
             聊天
           </button>
@@ -1735,15 +1809,11 @@ export function App() {
             <header className="toolbar">
               <div>
                 <h2>聊天</h2>
-                <p>{status}</p>
+                <p>{modelUnavailable ? "当前模型不可用，请重新选择模型。" : status}</p>
               </div>
               <div className="control-row">
                 <select value={model} onChange={(event) => updateChatModel(event.target.value)}>
-                  {modelOptions.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.display_name || item.id}
-                    </option>
-                  ))}
+                  {modelOptions.map(renderModelOption)}
                 </select>
                 <select value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value)}>
                   {chatReasoningOptions.map((effort) => (
@@ -1812,7 +1882,7 @@ export function App() {
                 <div className="usage-pill">
                   {usage ? `tokens ${usage.total_tokens}` : "tokens --"}
                 </div>
-                <button className="secondary-button" onClick={retryLast} disabled={isStreaming || messages.length === 0}>
+                <button className="secondary-button" onClick={retryLast} disabled={isStreaming || modelUnavailable || messages.length === 0}>
                   <RefreshCw size={16} />
                   重试
                 </button>
@@ -1822,7 +1892,7 @@ export function App() {
                     停止
                   </button>
                 ) : (
-                  <button className="primary-button" onClick={() => void sendMessage()}>
+                  <button className="primary-button" disabled={modelUnavailable} onClick={() => void sendMessage()}>
                     <Send size={16} />
                     发送
                   </button>
@@ -2030,13 +2100,11 @@ export function App() {
                     value={configForm.defaultModel}
                     onChange={(event) => setConfigForm({ ...configForm, defaultModel: event.target.value })}
                   >
-                    {modelOptions.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.display_name || item.id}
-                      </option>
-                    ))}
+                    {modelOptions.map(renderModelOption)}
                   </select>
-                  {modelCatalogError ? <small className="field-error">{modelCatalogError}</small> : null}
+                  {modelCatalogError || modelCatalog?.warning ? (
+                    <small className="field-error">{modelCatalogError || modelCatalog?.warning}</small>
+                  ) : null}
                 </label>
                 <label>
                   <span>Codex 登录同步来源</span>
@@ -2105,7 +2173,7 @@ export function App() {
             <header className="toolbar">
               <div>
                 <h2>模型配置</h2>
-                <p>请求未显式传参时，按真实 Codex 模型应用以下缺省值。</p>
+                <p>{modelCatalog?.warning || "请求未显式传参时，按真实 Codex 模型应用以下缺省值。"}</p>
               </div>
               <button className="secondary-button" onClick={() => void loadModelCatalog(true)}>
                 <RefreshCw size={16} />
@@ -2571,6 +2639,15 @@ export function App() {
               </button>
             </header>
             <div className="request-log-drawer-body quota-detail-drawer-body">
+              {selectedQuotaDetails.account ? (
+                <AccountModelList
+                  key={selectedQuotaDetails.account.key}
+                  account={selectedQuotaDetails.account}
+                  onRefresh={async () => {
+                    setOauthAccounts(await refreshAccountModels(apiKey, selectedQuotaDetails.account!.key));
+                  }}
+                />
+              ) : null}
               {selectedQuotaDetails.usage ? (
                 <>
                   <UsageLimitCard title="Codex 主额度" rateLimit={selectedQuotaDetails.usage.rateLimit} />

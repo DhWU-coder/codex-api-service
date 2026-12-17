@@ -156,6 +156,15 @@ def parse_cli_models(raw_output: str) -> ModelCatalogSnapshot:
     """解析 codex debug models 输出为目录快照。"""
     data = json.loads(raw_output)
     raw_models = data.get("models", []) if isinstance(data, dict) else data
+    entries = parse_model_entries(raw_models, source="cli")
+    return ModelCatalogSnapshot(
+        models=entries,
+        effective_default_model=entries[0].id if entries else "",
+    )
+
+
+def parse_model_entries(raw_models: Any, *, source: str) -> tuple[ModelCatalogEntry, ...]:
+    """复用 CLI 与账号模型目录的名称、可见性及推理档位解析。"""
     entries: list[ModelCatalogEntry] = []
     if isinstance(raw_models, list):
         for index, item in enumerate(raw_models):
@@ -181,14 +190,10 @@ def parse_cli_models(raw_output: str) -> ModelCatalogSnapshot:
                     visible=_model_visibility(item),
                     priority=item.get("priority") if isinstance(item.get("priority"), (int, float)) else None,
                     order=index,
+                    source=source,
                 )
             )
-    return ModelCatalogSnapshot(
-        models=tuple(entries),
-        effective_default_model=entries[0].id if entries else "",
-        source="cli",
-        cache_state="fresh",
-    )
+    return tuple(entries)
 
 
 def model_list_response(snapshot: ModelCatalogSnapshot) -> dict[str, Any]:

@@ -101,6 +101,13 @@ def create_app(
         usage_path=app_config.usage.path,
     )
     catalog = model_catalog or CodexModelCatalog(config_getter=lambda: app_config, runner=model_catalog_runner)
+
+    async def current_models(*, refresh: bool = False) -> ModelCatalogSnapshot:
+        """账号池模式统一使用可调度目录，单客户端沿用原来的目录提供者。"""
+        if account_pool is not None:
+            return await account_pool.model_catalog(refresh=refresh)
+        return await catalog.snapshot(refresh=refresh)
+
     app = FastAPI(title="Codex OpenAI API Service", version="0.1.0")
 
     if account_pool is not None:
@@ -145,7 +152,7 @@ def create_app(
         """返回 OpenAI-compatible 模型列表。"""
         _require_local_auth(request, app_config)
         started = time.perf_counter()
-        snapshot = await catalog.snapshot()
+        snapshot = await current_models()
         _require_model_catalog(snapshot)
         response_body = model_list_response(snapshot)
         request_log.record(
@@ -163,7 +170,7 @@ def create_app(
         """返回 Anthropic 网关模型发现所需的模型列表。"""
         _require_local_auth(request, app_config)
         started = time.perf_counter()
-        snapshot = await catalog.snapshot()
+        snapshot = await current_models()
         _require_model_catalog(snapshot)
         response_body = anthropic_model_list_response(snapshot)
         request_log.record(
@@ -284,7 +291,7 @@ def create_app(
         started = time.perf_counter()
         path = request.url.path
         body = await request.json()
-        snapshot = await catalog.snapshot()
+        snapshot = await current_models()
         requested_model, codex_model = _anthropic_requested_and_codex_model(body.get("model"), snapshot, app_config)
         payload = _anthropic_body_to_codex_payload(body, app_config, codex_model)
         request_metadata = {
@@ -344,8 +351,10 @@ def create_app(
     async def admin_models(request: Request, refresh: bool = False) -> dict[str, Any]:
         """返回控制台模型选择器使用的动态模型目录。"""
         _require_local_auth(request, app_config)
-        snapshot = await catalog.snapshot(refresh=refresh)
-        _require_model_catalog(snapshot)
+        snapshot = await current_models(refresh=refresh)
+        # 管理台需要区分账号目录为空和旧版目录服务异常，避免恢复无权限的选项。
+        if account_pool is None:
+            _require_model_catalog(snapshot)
         return _admin_model_catalog_response(snapshot)
 
     @app.patch("/admin/config")
@@ -581,6 +590,18 @@ def create_app(
         if usage is None and account_pool.store.get(account_key) is None:
             raise HTTPException(status_code=404, detail="OAuth account not found")
         return account_pool.snapshot()
+
+    @app.post("/admin/oauth/accounts/{account_key}/models/refresh")
+    async def admin_oauth_models_refresh(account_key: str, request: Request) -> dict[str, Any]:
+        """单独刷新选中账号的模型目录，不触发额度刷新或模型生成。"""
+        _require_local_auth(request, app_config)
+        if account_pool is None:
+            raise HTTPException(status_code=409, detail="Multi OAuth account pool is unavailable")
+        await account_pool.ensure_initialized()
+        try:
+            return await account_pool.refresh_models(account_key)
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="OAuth account not found") from error
 
     @app.get("/admin/requests")
     async def admin_requests(request: Request, limit: str = "100") -> dict[str, Any]:

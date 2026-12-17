@@ -281,6 +281,15 @@ class AccountPoolAuth(CodexAuth):
         super().__init__(auth_path=authorizations.auth_path, allow_import=False, allow_interactive_login=False)
         self.authorizations = authorizations
 
+    def refresh_selected(self, selected: AuthorizationSelection) -> CodexCredentials:
+        """只执行网络刷新，后台查询可在线程中复用，写回仍由调用方校验授权。"""
+        try:
+            return self.refresh_func(selected.credentials.refresh)
+        except RuntimeError as error:
+            if not _is_refresh_token_invalidated(error):
+                raise
+            raise OAuthLoginRequired("OAuth account requires login", credentials_fingerprint=selected.fingerprint) from error
+
     def ensure_credentials(self) -> CodexCredentials:
         """优先刷新当前授权，不删除备用来源，也不在本层重复请求。"""
         selected = self.authorizations.select()
@@ -288,12 +297,7 @@ class AccountPoolAuth(CodexAuth):
             raise OAuthLoginRequired("OAuth account requires login")
         credentials = selected.credentials
         if credentials_expired_or_near(credentials):
-            try:
-                refreshed = self.refresh_func(credentials.refresh)
-            except RuntimeError as error:
-                if not _is_refresh_token_invalidated(error):
-                    raise
-                raise OAuthLoginRequired("OAuth account requires login", credentials_fingerprint=selected.fingerprint) from error
+            refreshed = self.refresh_selected(selected)
             self.authorizations.save_refreshed(selected, refreshed)
             # 条件更新失败意味着有新登录，下一次读取应使用新授权而非旧刷新结果。
             current = self.authorizations.select()
