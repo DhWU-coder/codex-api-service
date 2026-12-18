@@ -599,6 +599,30 @@ describe("App theme mode", () => {
     expect(await screen.findByText("GPT-5.3-Codex-Spark")).toBeTruthy();
   });
 
+  it.each(["OAuth 账号", "额度状态"])("shows weekly weight units in the %s drawer", async (page) => {
+    // 权重明细按窗口时长匹配，顺序相反也不能把 Weekly 的限制标到 5h 或附加额度上。
+    oauthAccountsResponse = {
+      ...oauthAccountsStatus,
+      accounts: [{
+        ...oauthAccountsStatus.accounts[0],
+        weightWindows: [
+          { limitWindowSeconds: 604800, capacity: 1, ratePerMinute: 0.0001234, limiting: true },
+          { limitWindowSeconds: 18000, capacity: 0.25, ratePerMinute: 0.0005, limiting: false }
+        ]
+      }]
+    };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: page }));
+    const name = page === "额度状态" ? "查看 账号 A Codex 主额度详情" : "账号 A";
+    fireEvent.click(await screen.findByRole("button", { name }));
+    const drawer = within(await screen.findByRole("dialog", { name: "额度详情" }));
+    expect(drawer.getByText("满额系数 0.25 · 折合周额度 16.75%")).toBeTruthy();
+    expect(drawer.getByText("满额系数 1 · 折合周额度 79%")).toBeTruthy();
+    expect(drawer.getByText("每分钟可用周额度 0.01234%")).toBeTruthy();
+    expect(drawer.getByText("Weekly 限制当前权重")).toBeTruthy();
+    expect(drawer.queryByText("5h 限制当前权重")).toBeNull();
+  });
+
   it("shows cached models and refreshes only the selected account in the drawer", async () => {
     // 目录查询异常时标注缓存，成功刷新后移除旧提示，被拒模型不能同时出现在可用列表。
     const account = oauthAccountsStatus.accounts[0];

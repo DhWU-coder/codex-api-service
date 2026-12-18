@@ -5,7 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from codex_api_service.oauth_scheduler import AccountCandidate, NoAvailableOAuthAccounts, OAuthScheduler, account_dispatch_weight
+from codex_api_service.oauth_scheduler import (
+    FIVE_HOUR_SECONDS, WEEKLY_SECONDS, AccountCandidate, BoundAccountUnavailable, DispatchWindow,
+    NoAvailableOAuthAccounts, OAuthScheduler, account_dispatch_weight,
+)
 
 
 def candidate(
@@ -22,8 +25,7 @@ def candidate(
     return AccountCandidate(
         key=key,
         plan_type=plan,
-        remaining_percent=remaining,
-        resets_at=now + reset_minutes * 60,
+        windows=(DispatchWindow(WEEKLY_SECONDS, remaining, now + reset_minutes * 60),),
         max_concurrency=max_concurrency,
         weight_multiplier=weight_multiplier,
     )
@@ -40,7 +42,61 @@ def test_dispatch_weight_uses_plan_remaining_and_reset_minutes() -> None:
     assert plus == pytest.approx(pro * 0.05)
     assert business == pytest.approx(pro * 0.05)
     assert unknown == pytest.approx(pro * 0.05)
-    assert account_dispatch_weight(candidate("zero", remaining=0, reset_minutes=0), now=1_000_000) == pytest.approx(0.001)
+    assert account_dispatch_weight(candidate("zero", remaining=0, reset_minutes=0), now=1_000_000) == 0
+
+
+@pytest.mark.parametrize(
+    ("five_left", "week_left", "week_minutes", "expected", "limiting"),
+    [
+        (18, 35, 8400, 0.35 / 8400, [False, True]),
+        (18, 35, 600, 0.18 * 0.25 / 180, [True, False]),
+        (40, 40, 720, 0.10 / 180, [True, True]),
+        (0, 80, 600, 0, [True, False]),
+        (100, 0, 600, 0, [False, True]),
+    ],
+)
+def test_weekly_units_use_the_tighter_rate(five_left, week_left, week_minutes, expected, limiting) -> None:
+    """按周额度比较两个速率，时间变化可以让限制窗口切换，倍率只乘一次。"""
+    now = 1_000_000
+    account = replace(candidate("dual", plan="plus", weight_multiplier=3.7), windows=(
+        DispatchWindow(FIVE_HOUR_SECONDS, five_left, now + 180 * 60),
+        DispatchWindow(WEEKLY_SECONDS, week_left, now + week_minutes * 60),
+    ))
+    assert account_dispatch_weight(account, now=now) == pytest.approx(expected * 0.05 * 3.7)
+    details = account.quota_details(now)
+    assert [item["capacity"] for item in details] == [0.25, 1]
+    assert [item["limiting"] for item in details] == limiting
+
+
+def test_single_window_and_missing_reset_time() -> None:
+    """单独的 5h 也使用四分之一周，未知重置时间按完整周期估算。"""
+    now = 1_000_000
+    single = replace(candidate("five"), windows=(DispatchWindow(FIVE_HOUR_SECONDS, 40, 0),))
+    assert account_dispatch_weight(single, now=now) == pytest.approx(0.4 * 0.25 / 300)
+    assert account_dispatch_weight(candidate("week", reset_minutes=0), now=now) == pytest.approx(0.5)
+    assert account_dispatch_weight(AccountCandidate(key="new", plan_type="pro"), now=now) == pytest.approx(1 / 300)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_skips_exhausted_accounts_and_compares_weekly_units() -> None:
+    """相同剩余比例和重置时间下，5h 与周窗口的真实分流比例为一比四。"""
+    now = 1_000_000
+    scheduler = OAuthScheduler(global_max=None, clock=lambda: now)
+    weekly = candidate("week")
+    five = replace(weekly, key="five", windows=(DispatchWindow(FIVE_HOUR_SECONDS, 50, now + 3600),))
+    exhausted = replace(five, key="empty", windows=(*five.windows, DispatchWindow(WEEKLY_SECONDS, 0, now + 3600)))
+    scheduler.update_accounts([weekly, five, exhausted])
+    scheduler._smooth_current["empty"] = 100
+    counts = Counter()
+    for _ in range(50):
+        async with await scheduler.acquire() as lease:
+            counts[lease.account_key] += 1
+    assert counts == {"week": 40, "five": 10}
+    with pytest.raises(BoundAccountUnavailable):
+        await scheduler.acquire(bound_account_key="empty")
+    scheduler.update_accounts([exhausted])
+    with pytest.raises(NoAvailableOAuthAccounts):
+        await scheduler.acquire()
 
 
 @pytest.mark.asyncio

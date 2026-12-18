@@ -501,8 +501,8 @@ async def test_refresh_account_keeps_existing_refresh_intervals(
     await pool.close()
 
 
-def test_dispatch_window_prefers_five_hours_and_falls_back_to_shortest() -> None:
-    """验证调度按真实时长选择 5 小时窗口，而不是盲目选择 primary。"""
+def test_dispatch_windows_use_real_durations_and_fall_back_to_shortest() -> None:
+    """验证调度同时选择两个真实窗口，不依赖 primary 与 secondary 的位置。"""
     usage = usage_snapshot(80)
     usage["rateLimit"]["windows"] = [
         {
@@ -521,9 +521,8 @@ def test_dispatch_window_prefers_five_hours_and_falls_back_to_shortest() -> None
         },
     ]
 
-    selected = OAuthAccountPool._dispatch_window(usage)
-
-    assert selected["label"] == "5h"
+    selected = OAuthAccountPool._dispatch_windows(usage)
+    assert [(item.seconds, item.remaining_percent) for item in selected] == [(18_000, 40), (604_800, 80)]
     usage["rateLimit"]["windows"] = [
         usage["rateLimit"]["windows"][0],
         {
@@ -534,7 +533,78 @@ def test_dispatch_window_prefers_five_hours_and_falls_back_to_shortest() -> None
             "resetAt": 4_102_100_000,
         },
     ]
-    assert OAuthAccountPool._dispatch_window(usage)["label"] == "1d"
+    assert [item.seconds for item in OAuthAccountPool._dispatch_windows(usage)] == [86_400]
+
+
+@pytest.mark.asyncio
+async def test_weekly_rate_drives_snapshot_and_distribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """预计占比、详情和实际轮换都应使用限制速率，并排除附加模型的独立额度。"""
+    pool = make_account_pool(tmp_path, SuccessfulAccountClient())
+    other = await add_pool_account(pool, "weekly-only")
+    now = 1_800_000_000
+    monkeypatch.setattr(oauth_pool_module.time, "time", lambda: now)
+    pool.scheduler.clock = lambda: now
+    dual = usage_snapshot(80)
+    dual["rateLimit"]["windows"][0]["resetAt"] = now + 60 * 60
+    weekly = {"remainingPercent": 10, "limitWindowSeconds": 604_800, "resetAt": now + 1000 * 60}
+    dual["rateLimit"]["windows"].append(weekly)
+    dual["additionalRateLimits"] = [usage_snapshot(0)]
+    pool.runtimes["account-a"].usage = dual
+    pool.runtimes[other.key].usage = {
+        "planType": "pro", "rateLimit": {"windows": [{**weekly, "remainingPercent": 40}]},
+    }
+    try:
+        accounts = {item["key"]: item for item in pool.snapshot()["accounts"]}
+        first = accounts["account-a"]
+        assert first["weight"] == pytest.approx(0.1 / 1000)
+        assert first["estimatedShare"] == pytest.approx(0.2)
+        assert [w["limiting"] for w in first["weightWindows"]] == [False, True]
+        assert first["weightWindows"][0]["ratePerMinute"] == pytest.approx(0.8 * 0.25 / 60)
+        assert accounts[other.key]["weight"] == pytest.approx(0.4 / 1000)
+        selected = []
+        for _ in range(25):
+            async with await pool.scheduler.acquire() as lease:
+                selected.append(lease.account_key)
+        assert selected.count("account-a") == 5
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("five", "week"), [(0, 50), (100, 0), (0, 0)])
+async def test_empty_window_stops_dispatch_until_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, five: int, week: int,
+) -> None:
+    """上游仍返回 allowed 时也隔离空窗口，低周额度触发加速刷新，恢复后重新分配。"""
+    pool = make_account_pool(tmp_path, SuccessfulAccountClient())
+    now = 1_800_000_000
+    monkeypatch.setattr(oauth_pool_module.time, "time", lambda: now)
+    usage = usage_snapshot(five)
+    usage["rateLimit"]["windows"].append({"remainingPercent": week, "limitWindowSeconds": 604_800})
+
+    async def fake_fetch_usage(**_kwargs: Any) -> dict[str, Any]:
+        """模拟没有限流标记的主额度。"""
+        return usage
+
+    monkeypatch.setattr(oauth_pool_module, "fetch_codex_usage_snapshot", fake_fetch_usage)
+    try:
+        await pool.refresh_account("account-a")
+        item = pool.snapshot()["accounts"][0]
+        assert item["status"] == "rate_limited" and item["weight"] == item["estimatedShare"] == 0
+        assert item["usage"]["rateLimit"]["limitReached"] and not item["usage"]["rateLimit"]["allowed"]
+        assert item["nextRefreshAt"] == now + 30
+        assert not (await pool.model_catalog()).models
+        with pytest.raises(NoAvailableOAuthAccounts):
+            await pool.create_response({"model": "test"})
+        usage = usage_snapshot(80)
+        usage["rateLimit"]["windows"].append({"remainingPercent": 6, "limitWindowSeconds": 604_800})
+        await pool.refresh_account("account-a")
+        item = pool.snapshot()["accounts"][0]
+        assert item["status"] == "available" and item["weight"] > 0
+        assert item["nextRefreshAt"] == now + 60
+        assert (await pool.create_response({"model": "test"}))["id"] == "resp_account"
+    finally:
+        await pool.close()
 
 
 @pytest.mark.asyncio

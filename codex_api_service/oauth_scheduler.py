@@ -12,6 +12,28 @@ from .account_models import AccountModels
 
 
 PLAN_FACTORS = {"pro": 1.0, "plus": 0.05, "business": 0.05}
+FIVE_HOUR_SECONDS = 5 * 60 * 60
+WEEKLY_SECONDS = 7 * 24 * 60 * 60
+
+
+@dataclass(frozen=True)
+class DispatchWindow:
+    """按真实窗口时长把剩余量统一折算成周额度。"""
+
+    seconds: int
+    remaining_percent: float
+    resets_at: float
+
+    @property
+    def capacity(self) -> float:
+        """一份 5h 满额相当于四分之一周，其他单窗口保持原基准。"""
+        return 0.25 if self.seconds == FIVE_HOUR_SECONDS else 1.0
+
+    def rate(self, now: float) -> float:
+        """每分钟可分配的周额度，重置时间缺失时按完整周期估算。"""
+        remaining = max(0.0, self.remaining_percent) / 100 * self.capacity
+        seconds = self.resets_at - now if self.resets_at > 0 else self.seconds
+        return remaining / max(seconds / 60, 1.0)
 
 
 @dataclass(frozen=True)
@@ -20,14 +42,32 @@ class AccountCandidate:
 
     key: str
     plan_type: str = "unknown"
-    remaining_percent: float = 100.0
-    resets_at: float = 0.0
+    windows: tuple[DispatchWindow, ...] = ()
     enabled: bool = True
     status: str = "available"
     max_concurrency: int | None = None
     weight_multiplier: float = 1.0
     # 独立使用调度器时可不提供目录，账号池总是传入当前授权的目录。
     models: AccountModels | None = None
+
+    @property
+    def available(self) -> bool:
+        """耗尽时排除候选，不能只将权重清零后仍允许被选中。"""
+        return self.enabled and self.status == "available" and all(w.remaining_percent > 0 for w in self.windows)
+
+    def quota_details(self, now: float) -> list[dict]:
+        """详情与调度共用窗口速率，相同速率的窗口共同限制分配。"""
+        rates = [window.rate(now) for window in self.windows]
+        minimum = min(rates, default=None)
+        return [
+            {
+                "limitWindowSeconds": window.seconds,
+                "capacity": window.capacity,
+                "ratePerMinute": rate,
+                "limiting": rate == minimum,
+            }
+            for window, rate in zip(self.windows, rates)
+        ]
 
 
 class BoundAccountUnavailable(RuntimeError):
@@ -66,12 +106,14 @@ class ModelCatalogUnavailable(RuntimeError):
 
 
 def account_dispatch_weight(account: AccountCandidate, *, now: float | None = None) -> float:
-    """自动额度权重乘以账号自定义倍率，不改变可用性和并发限制。"""
+    """取更紧张的窗口速率，套餐和自定义倍率各应用一次。"""
+    if not account.available:
+        return 0.0
     current = time.time() if now is None else now
     plan_factor = PLAN_FACTORS.get(account.plan_type.strip().lower(), 0.05)
-    remaining_ratio = max(float(account.remaining_percent) / 100.0, 0.001)
-    reset_minutes = max((float(account.resets_at) - current) / 60.0, 1.0)
-    return plan_factor * remaining_ratio / reset_minutes * account.weight_multiplier
+    # 首次读取额度之前沿用原来的 100% / 300 分钟兜底，避免凭空添加额度窗口。
+    rate = min((window.rate(current) for window in account.windows), default=1 / 300)
+    return plan_factor * rate * account.weight_multiplier
 
 
 class AccountLease:
@@ -141,6 +183,10 @@ class OAuthScheduler:
         """返回当前全局并发、账号并发和等待队列计数。"""
         return self._global_active, dict(self._account_active), len(self._waiters)
 
+    def candidates(self) -> tuple[AccountCandidate, ...]:
+        """供账号池复用当前候选，避免模型目录、预计占比与实际可调度范围不一致。"""
+        return tuple(self._accounts.values())
+
     async def acquire(
         self,
         *,
@@ -181,7 +227,7 @@ class OAuthScheduler:
         """在当前槽位状态下选择绑定账号或普通加权账号。"""
         if bound_account_key is not None:
             account = self._accounts.get(bound_account_key)
-            if account is None or not account.enabled or account.status != "available":
+            if account is None or not account.available:
                 raise BoundAccountUnavailable(
                     "previous_response_id 所属 OAuth 账户当前不可用，请重新登录该账号或不带 previous_response_id 发起新会话"
                 )
@@ -190,8 +236,7 @@ class OAuthScheduler:
             for item in self._accounts.values()
             if item.key not in excluded_account_keys
             and (bound_account_key is None or item.key == bound_account_key)
-            and item.enabled
-            and item.status == "available"
+            and item.available
         ]
         if not eligible:
             raise NoAvailableOAuthAccounts("没有可用的 OAuth 账号，请检查账号登录状态、启用状态和额度")
@@ -211,7 +256,9 @@ class OAuthScheduler:
             return None
         if bound_account_key is not None:
             return bound_account_key
-        weighted = [(item, account_dispatch_weight(item, now=self.clock())) for item in candidates]
+        # 所有候选共享一个时刻，保证同样的重置时间得到相同的分数。
+        now = self.clock()
+        weighted = [(item, account_dispatch_weight(item, now=now)) for item in candidates]
         total = sum(weight for _, weight in weighted)
         for item, weight in weighted:
             self._smooth_current[item.key] = self._smooth_current.get(item.key, 0.0) + weight

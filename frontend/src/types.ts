@@ -170,6 +170,13 @@ export type OAuthAccountSnapshot = {
   lastError: string | null;
   usage: CodexUsageSnapshot | null;
   weight: number;
+  // 每个主额度窗口按周满额折算的调度速率，旧后端可能不提供。
+  weightWindows?: Array<{
+    limitWindowSeconds: number;
+    capacity: number;
+    ratePerMinute: number;
+    limiting: boolean;
+  }>;
   // 旧后端缺少倍率时保持默认 1 倍，不改变原有自动调度。
   weightMultiplier?: number;
   estimatedShare: number;

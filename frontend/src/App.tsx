@@ -665,17 +665,24 @@ function formatPlanType(planType: string): string {
   return `${normalized.slice(0, 1).toUpperCase()}${normalized.slice(1).toLowerCase()}`;
 }
 
+// 小于 0.01% 的周额度速率也需保留有效数字。
+const quotaPercent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumSignificantDigits: 4 });
+
 function UsageLimitCard({
   title,
   rateLimit,
+  weightWindows,
   detailLabel,
   onOpen
 }: {
   title: string;
   rateLimit: CodexUsageRateLimit;
+  weightWindows?: OAuthAccountSnapshot["weightWindows"];
   detailLabel?: string;
   onOpen?: () => void;
 }) {
+  // 只在账号主额度详情内展示调度依据，限制窗口由后端用未取整的数值判断。
+  const details = weightWindows?.filter((item) => [18000, 604800].includes(item.limitWindowSeconds)) ?? [];
   return (
     <section
       aria-label={onOpen ? detailLabel || `查看 ${title}详情` : undefined}
@@ -700,18 +707,30 @@ function UsageLimitCard({
         </div>
       </div>
       <div className="codex-limit-windows">
-        {rateLimit.windows.map((window) => (
-          <div className="codex-limit-window" key={`${title}-${window.kind}`}>
-            <div className="codex-limit-window-head">
-              <span>{window.label} 剩余</span>
-              <strong>{window.remainingPercent}%</strong>
+        {rateLimit.windows.map((window) => {
+          const detail = details.find((item) => item.limitWindowSeconds === window.limitWindowSeconds);
+          return (
+            <div className="codex-limit-window" key={`${title}-${window.kind}`}>
+              <div className="codex-limit-window-head">
+                <span>{window.label} 剩余</span>
+                <strong>{window.remainingPercent}%</strong>
+              </div>
+              <div className="codex-limit-track" aria-hidden="true">
+                <span style={{ width: `${window.remainingPercent}%` }} />
+              </div>
+              <small>重置：{formatResetTime(window.resetAt)}</small>
+              {detail ? (
+                <div className="quota-weight-detail">
+                  <small>满额系数 {detail.capacity} · 折合周额度 {quotaPercent.format(window.remainingPercent / 100 * detail.capacity)}</small>
+                  <small>每分钟可用周额度 {quotaPercent.format(detail.ratePerMinute)}</small>
+                  {detail.limiting && details.length > 1 ? (
+                    <strong>{window.remainingPercent <= 0 ? `${window.label} 已耗尽，暂停分配` : `${window.label} 限制当前权重`}</strong>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
-            <div className="codex-limit-track" aria-hidden="true">
-              <span style={{ width: `${window.remainingPercent}%` }} />
-            </div>
-            <small>重置：{formatResetTime(window.resetAt)}</small>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </section>
   );
@@ -2650,7 +2669,11 @@ export function App() {
               ) : null}
               {selectedQuotaDetails.usage ? (
                 <>
-                  <UsageLimitCard title="Codex 主额度" rateLimit={selectedQuotaDetails.usage.rateLimit} />
+                  <UsageLimitCard
+                    title="Codex 主额度"
+                    rateLimit={selectedQuotaDetails.usage.rateLimit}
+                    weightWindows={selectedQuotaDetails.account?.weightWindows}
+                  />
                   {selectedQuotaDetails.usage.additionalRateLimits.map((item) => (
                     <UsageLimitCard
                       key={item.meteredFeature || item.limitName}
@@ -2978,7 +3001,7 @@ export function App() {
                       onClick={() => setAccountEditor({ ...accountEditor, weightMultiplier: "1", error: "" })}
                     >恢复默认（1×）</button>
                   </div>
-                  <p className="account-weight-hint">最终权重 = 自动权重 × 倍率。保存后立即生效，但不是固定请求占比；账号仍须通过登录、额度和并发检查。如需停止分配，请停用账号。</p>
+                  <p className="account-weight-hint">Weekly 满额计为 1，5h 满额计为 0.25。各窗口按距重置的时间折算每分钟可用额度，取较小值乘以套餐系数和自定义倍率。任一窗口耗尽时暂停分配。</p>
                 </div>
               ) : (
                 <div className="account-concurrency-options">

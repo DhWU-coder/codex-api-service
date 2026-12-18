@@ -1837,6 +1837,20 @@ th {
   gap: 8px;
 }
 
+/* 调度依据紧跟各自的重置时间，窄屏沿用额度窗口的单列布局。 */
+.quota-weight-detail {
+  display: grid;
+  gap: 5px;
+  border-top: 1px solid var(--panel-border);
+  padding-top: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-weight-detail strong {
+  font-size: 13px;
+  color: var(--page-title);
+}
+
 .codex-limit-window-head {
   display: flex;
   gap: 10px;

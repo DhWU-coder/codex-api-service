@@ -21,8 +21,9 @@ from .oauth_accounts import OAuthAccountRecord, OAuthAccountStore
 from .oauth_credentials import AccountPoolAuth
 from .oauth_login import OAuthLoginManager
 from .oauth_scheduler import (
-    AccountCandidate, AccountLease, BoundAccountUnavailable, ModelCatalogUnavailable, ModelNotSupported,
-    NoAvailableOAuthAccounts, OAuthScheduler,
+    FIVE_HOUR_SECONDS, WEEKLY_SECONDS, AccountCandidate, AccountLease, BoundAccountUnavailable,
+    DispatchWindow, ModelCatalogUnavailable, ModelNotSupported, NoAvailableOAuthAccounts, OAuthScheduler,
+    account_dispatch_weight,
 )
 from .oauth_sync import OAuthSyncService
 from .response_bindings import ResponseBindingStore
@@ -40,14 +41,6 @@ def _integer(value: Any) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
-
-
-def _positive_number(value: Any) -> bool:
-    """判断额度窗口是否包含可用于调度的正时长。"""
-    try:
-        return float(value or 0) > 0
-    except (TypeError, ValueError):
-        return False
 
 
 @dataclass
@@ -568,12 +561,16 @@ class OAuthAccountPool:
         # 调用失败或重新登录可能发生在额度请求期间，旧结果不能覆盖新的认证状态。
         if not self._refresh_is_current(runtime, generation):
             return None
+        # 未收到明确的限流标记时，任一调度窗口归零也要暂停，等待新快照恢复。
+        windows = self._dispatch_windows(usage)
+        remaining = min((window.remaining_percent for window in windows), default=100.0)
+        if remaining <= 0:
+            # 账号详情的主额度状态与本地调度一致，附加模型的独立额度保持原样。
+            usage = {**usage, "rateLimit": {**usage["rateLimit"], "allowed": False, "limitReached": True}}
         runtime.usage = usage
         runtime.last_successful_refresh_at = time.time()
         runtime.status = "available" if usage.get("rateLimit", {}).get("allowed", True) else "rate_limited"
         runtime.last_error = None
-        primary = self._dispatch_window(usage)
-        remaining = float(primary.get("remainingPercent", 100)) if primary else 100.0
         interval = 30 if remaining < 5 else 60 if remaining < 10 else 300
         runtime.next_refresh_at = time.time() + interval
         self._update_scheduler()
@@ -608,17 +605,11 @@ class OAuthAccountPool:
         self._rebuild_runtimes()
         global_active, account_active, waiting_count = self.scheduler.active_snapshot()
         items = []
-        weights: dict[str, float] = {}
-        candidates = self._candidates()
-        from .oauth_scheduler import account_dispatch_weight
-
-        for candidate in candidates:
-            # 预计占比只统计实际会参与调度的账号，避免停用或限流账号稀释分母。
-            weights[candidate.key] = (
-                account_dispatch_weight(candidate)
-                if candidate.enabled and candidate.status == "available"
-                else 0.0
-            )
+        # 预计占比和详情与本次调度快照使用相同的窗口、倍率和时间。
+        now = time.time()
+        candidates = self.scheduler.candidates()
+        weights = {item.key: account_dispatch_weight(item, now=now) for item in candidates}
+        details = {item.key: item.quota_details(now) for item in candidates}
         weight_total = sum(weights.values()) or 1.0
         for record in self.store.list():
             runtime = self.runtimes.get(record.key)
@@ -638,6 +629,7 @@ class OAuthAccountPool:
                         refreshing=record.key in self._model_tasks and not self._model_tasks[record.key].done(),
                     ) if runtime else None,
                     "weight": weights.get(record.key, 0.0),
+                    "weightWindows": details.get(record.key, []),
                     "weightMultiplier": record.weight_multiplier,
                     "estimatedShare": weights.get(record.key, 0.0) / weight_total,
                     "nextRefreshAt": runtime.next_refresh_at if runtime else 0,
@@ -783,11 +775,7 @@ class OAuthAccountPool:
 
     def _available_keys(self) -> set[str]:
         """返回当前启用且未被暂停的账号键。"""
-        return {
-            key
-            for key, runtime in self.runtimes.items()
-            if runtime.record.enabled and runtime.status == "available"
-        }
+        return {item.key for item in self.scheduler.candidates() if item.available}
 
     def _update_scheduler(self) -> None:
         self.scheduler.update_accounts(self._candidates())
@@ -796,13 +784,11 @@ class OAuthAccountPool:
         """把账号运行状态转换为调度快照。"""
         candidates = []
         for runtime in self.runtimes.values():
-            primary = self._dispatch_window(runtime.usage)
             candidates.append(
                 AccountCandidate(
                     key=runtime.record.key,
                     plan_type=str((runtime.usage or {}).get("planType") or "unknown"),
-                    remaining_percent=float(primary.get("remainingPercent", 100)) if primary else 100,
-                    resets_at=float(primary.get("resetAt", time.time() + 300 * 60)) if primary else time.time() + 300 * 60,
+                    windows=self._dispatch_windows(runtime.usage),
                     enabled=runtime.record.enabled,
                     status=runtime.status,
                     max_concurrency=runtime.record.max_concurrency,
@@ -845,26 +831,22 @@ class OAuthAccountPool:
         )
 
     @staticmethod
-    def _dispatch_window(usage: dict[str, Any] | None) -> dict[str, Any]:
-        """优先选择真实 5 小时窗口，没有时回退到最短有效窗口。"""
+    def _dispatch_windows(usage: dict[str, Any] | None) -> tuple[DispatchWindow, ...]:
+        """按时长识别主额度的 5h 和 Weekly，非标准组合沿用最短窗口兜底。"""
         if not isinstance(usage, dict):
-            return {}
+            return ()
         rate_limit = usage.get("rateLimit")
         windows = rate_limit.get("windows", []) if isinstance(rate_limit, dict) else []
-        valid_windows = [
-            item
-            for item in windows
-            if isinstance(item, dict) and _positive_number(item.get("limitWindowSeconds"))
-        ]
-        five_hour = next(
-            (item for item in valid_windows if _integer(item.get("limitWindowSeconds")) == 5 * 60 * 60),
-            None,
-        )
-        if five_hour is not None:
-            return five_hour
-        return min(valid_windows, key=lambda item: _integer(item.get("limitWindowSeconds")), default={})
-
-    @staticmethod
-    def _primary_window(usage: dict[str, Any] | None) -> dict[str, Any]:
-        """兼容旧调用方，返回当前用于调度的额度窗口。"""
-        return OAuthAccountPool._dispatch_window(usage)
+        by_seconds: dict[int, DispatchWindow] = {}
+        for item in windows:
+            if not isinstance(item, dict):
+                continue
+            seconds = _integer(item.get("limitWindowSeconds"))
+            if seconds > 0:
+                by_seconds[seconds] = DispatchWindow(
+                    seconds, float(item.get("remainingPercent", 100)), float(item.get("resetAt") or 0),
+                )
+        if FIVE_HOUR_SECONDS in by_seconds:
+            # 保留旧版对非标准组合的 5h 优先规则，只与同一主额度的周窗口配对。
+            return tuple(by_seconds[s] for s in (FIVE_HOUR_SECONDS, WEEKLY_SECONDS) if s in by_seconds)
+        return (by_seconds[min(by_seconds)],) if by_seconds else ()
