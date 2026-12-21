@@ -73,6 +73,7 @@ from .openai_compat import (
 )
 from .oauth_pool import OAuthAccountPool
 from .request_log import RequestLogStore
+from .request_quota import RequestQuota
 from .request_policy import resolve_request_policy
 from .usage_log import UsageLogger
 
@@ -1124,7 +1125,7 @@ def _request_id(response: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _request_account_log_fields(client: Any) -> dict[str, str]:
+def _request_account_log_fields(client: Any) -> dict[str, str | RequestQuota]:
     """从账户感知客户端读取允许写入日志的安全账户字段。"""
     metadata_getter = getattr(client, "request_account_metadata", None)
     if not callable(metadata_getter):
@@ -1137,11 +1138,14 @@ def _request_account_log_fields(client: Any) -> dict[str, str]:
     if not isinstance(metadata, dict):
         return {}
 
-    safe_fields: dict[str, str] = {}
+    safe_fields: dict[str, str | RequestQuota] = {}
     for field_name in ("account_key", "account_alias"):
         value = metadata.get(field_name)
         if isinstance(value, str) and value.strip():
             safe_fields[field_name] = value.strip()
+    # 仅接受账号池构造的结构化快照，拒绝任意外部字典或原始响应头。
+    if "account_key" in safe_fields and isinstance(metadata.get("quota"), RequestQuota):
+        safe_fields["quota"] = metadata["quota"]
     return safe_fields
 
 

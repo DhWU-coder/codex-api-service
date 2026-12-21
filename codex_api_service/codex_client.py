@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
 from typing import Any
 
@@ -17,9 +18,11 @@ import httpx
 from .auth import CodexAuth
 from .config import CodexConfig
 from .oauth_credentials import credentials_fingerprint
+from .request_quota import RequestQuota
 
 # 这些状态通常是临时上游错误，可以在没有输出任何事件前重试。
 RETRYABLE_HTTP_STATUS = {502, 503, 504}
+logger = logging.getLogger(__name__)
 
 
 class CodexHTTPStatusError(RuntimeError):
@@ -72,6 +75,9 @@ class CodexClient:
         """初始化 client。"""
         self.auth = auth
         self.config = config
+        # 账号池可监听每次 HTTP 尝试，单独使用客户端时无需收集额度。
+        self.on_attempt: Callable[[], None] | None = None
+        self.on_quota: Callable[[RequestQuota, str], None] | None = None
 
     async def create_response(self, payload: dict[str, Any]) -> dict[str, Any]:
         """发送请求并聚合 Codex SSE 为完整响应。"""
@@ -139,6 +145,8 @@ class CodexClient:
         reloaded_after_revocation = False
 
         while True:
+            if self.on_attempt:
+                self.on_attempt()
             # ensure_credentials 会在必要时刷新 token 或触发首次登录。
             credentials = self.auth.ensure_credentials()
 
@@ -155,6 +163,15 @@ class CodexClient:
                     headers=_codex_headers(credentials.access),
                     json=request_payload,
                 ) as response:
+                    # 上游在生成前就给出剩余额度。只转交已校验的窗口，不保留原始响应头。
+                    if self.on_quota and response.status_code not in (401, 403):
+                        try:
+                            snapshot = RequestQuota.from_headers(response.headers)
+                            if snapshot:
+                                self.on_quota(snapshot, credentials_fingerprint(credentials))
+                        except Exception:
+                            # 监控失败不能中断生成或触发重试，原始异常也可能含敏感信息。
+                            logger.warning("响应头额度更新失败，等待后台刷新")
                     if response.status_code >= 400:
                         body = (await response.aread()).decode("utf-8", errors="replace")
                         if not reloaded_after_revocation and _is_revoked_oauth_token(response.status_code, body):

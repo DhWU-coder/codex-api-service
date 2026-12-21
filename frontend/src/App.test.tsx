@@ -1373,11 +1373,38 @@ describe("App theme mode", () => {
     expect(await screen.findByText("关闭")).toBeTruthy();
     expect(await screen.findByText("标准")).toBeTruthy();
     expect(within(dialog).getByText("owner@example.com")).toBeTruthy();
+    expect(within(dialog).queryByText("账号额度")).toBeNull();
     expect(await screen.findByText("本机（127.0.0.1）")).toBeTruthy();
     expect(screen.queryByText("request id")).toBeNull();
 
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "请求详情" })).toBeNull());
+  });
+
+  it("分开展示额度余量、观测变化和估算，缺少 5h 时保留周额度的位置", async () => {
+    // 故意将周窗口排在前面，保证两列始终按时长识别。
+    const at = new Date(2026, 11, 21, 11, 30, 12).getTime() / 1000;
+    const week = { minutes: 10080 as const, remaining_percent: 85, reset_at: at + 3600,
+      change_pp: 0, estimate_pp: null, samples: 0 };
+    requestLogsResponse = [
+      { ...requestLogItems[0], quota: { observed_at: at, previous_at: null, windows: [week] } },
+      { ...requestLogItems[1], quota: { observed_at: at, previous_at: at - 60, windows: [
+        week, { minutes: 300, remaining_percent: 0, reset_at: at + 1800,
+          change_pp: 2, estimate_pp: 0.00001, samples: 6 }
+      ] } }
+    ];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    expect(await screen.findByText("— / 85%")).toBeTruthy();
+    expect(screen.getByText("<0.001% / —")).toBeTruthy();
+    fireEvent.click(screen.getByText("0% / 85%"));
+    const drawer = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    expect(drawer.getByText("2026-12-21 11:30:12")).toBeTruthy();
+    expect(drawer.getByText("2026-12-21 11:29:12")).toBeTruthy();
+    expect(drawer.getByText("2026-12-21 12:30:12")).toBeTruthy();
+    expect(drawer.getByText("未观察到变化")).toBeTruthy();
+    expect(drawer.getByText("下降 2 个百分点")).toBeTruthy();
+    expect(drawer.getByText("约 <0.001%（6 条样本）")).toBeTruthy();
   });
 
   it("组合筛选账号、状态和关键字，同步统计及滚动位置", async () => {

@@ -8,13 +8,14 @@ import time
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from .account_models import AccountModels, fetch_account_models
 from .auth import OAuthLoginRequired, credentials_expired_or_near
 from .codex_client import CodexClient, CodexHTTPStatusError, _codex_client_version
-from .codex_usage import CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot
+from .codex_usage import CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot, merge_request_quota
 from .config import AppConfig
 from .model_catalog import ModelCatalogEntry, ModelCatalogSnapshot
 from .oauth_accounts import OAuthAccountRecord, OAuthAccountStore
@@ -26,7 +27,9 @@ from .oauth_scheduler import (
     account_dispatch_weight,
 )
 from .oauth_sync import OAuthSyncService
+from .request_quota import QuotaHistory, RequestQuota
 from .response_bindings import ResponseBindingStore
+from .usage_log import extract_usage
 
 ACCOUNT_REFRESH_TIMEOUT_SECONDS = 30.0
 SESSION_CLEANUP_TIMEOUT_SECONDS = 10.0
@@ -59,6 +62,7 @@ class AccountRuntime:
     auth_generation: int = 0
     reset_usage_session: bool = False
     models: AccountModels = field(default_factory=AccountModels)
+    quota_history: QuotaHistory = field(default_factory=QuotaHistory)
 
 
 class OAuthAccountPool:
@@ -86,7 +90,7 @@ class OAuthAccountPool:
         # 模型查询单独合并并发，不与额度读取共用超时或错误状态。
         self._model_tasks: dict[str, asyncio.Task[None]] = {}
         # ContextVar 让同一账户池处理并发请求时，各请求读取到自己的账户信息。
-        self._request_account: ContextVar[dict[str, str] | None] = ContextVar(
+        self._request_account: ContextVar[dict[str, str | RequestQuota] | None] = ContextVar(
             f"oauth_request_account_{id(self)}",
             default=None,
         )
@@ -305,7 +309,7 @@ class OAuthAccountPool:
             self._set_request_account(runtime.record)
             try:
                 response = await self._create_with_authorizations(runtime, upstream_payload)
-                self._remember_response(response, runtime.record.key)
+                self._remember_response(response, runtime, upstream_payload)
                 return response
             except (ModelNotSupported, ModelCatalogUnavailable) as error:
                 if bound is not None:
@@ -360,7 +364,7 @@ class OAuthAccountPool:
                     emitted = True
                     response = event.get("response")
                     if event.get("type") == "response.completed" and isinstance(response, dict):
-                        self._remember_response(response, runtime.record.key)
+                        self._remember_response(response, runtime, upstream_payload)
                     yield event
                 return
             except (ModelNotSupported, ModelCatalogUnavailable) as error:
@@ -457,7 +461,7 @@ class OAuthAccountPool:
         self._update_scheduler()
         return ready
 
-    def request_account_metadata(self) -> dict[str, str] | None:
+    def request_account_metadata(self) -> dict[str, str | RequestQuota] | None:
         """返回当前请求最后一次实际选中账户的安全元数据。"""
         metadata = self._request_account.get()
         return dict(metadata) if metadata is not None else None
@@ -554,6 +558,7 @@ class OAuthAccountPool:
             selected = self.store.authorizations(key).select()
             session = CodexUsageSession(account_home=selected.auth_path.parent)
             self._usage_sessions[key] = session
+        before = runtime.usage
         usage = await fetch_codex_usage_snapshot(
             client_version=_codex_client_version(),
             app_server_rpc=session.read_rate_limits,
@@ -561,6 +566,21 @@ class OAuthAccountPool:
         # 调用失败或重新登录可能发生在额度请求期间，旧结果不能覆盖新的认证状态。
         if not self._refresh_is_current(runtime, generation):
             return None
+        if runtime.usage is not before and runtime.usage:
+            # RPC 等待期间可能连续收到多份响应头，按窗口保留较新的数据。
+            latest = runtime.usage["rateLimit"]["windows"]
+            old = {w["limitWindowSeconds"]: w for w in (before or {}).get("rateLimit", {}).get("windows", [])}
+            changed = {w["limitWindowSeconds"]: w for w in latest if old.get(w["limitWindowSeconds"]) is not w}
+            limit = usage.get("rateLimit", {})
+            windows = {w["limitWindowSeconds"]: w for w in limit.get("windows", [])}
+            windows.update(changed)
+            usage = {**usage, "rateLimit": {**limit, "windows": [windows[k] for k in sorted(windows)]}}
+        return self._apply_usage(runtime, usage)
+
+    def _apply_usage(
+        self, runtime: AccountRuntime, usage: dict[str, Any], *, from_header: bool = False,
+    ) -> dict[str, Any]:
+        """让响应头和后台额度查询共用限流、调度及刷新规则。"""
         # 未收到明确的限流标记时，任一调度窗口归零也要暂停，等待新快照恢复。
         windows = self._dispatch_windows(usage)
         remaining = min((window.remaining_percent for window in windows), default=100.0)
@@ -572,7 +592,9 @@ class OAuthAccountPool:
         runtime.status = "available" if usage.get("rateLimit", {}).get("allowed", True) else "rate_limited"
         runtime.last_error = None
         interval = 30 if remaining < 5 else 60 if remaining < 10 else 300
-        runtime.next_refresh_at = time.time() + interval
+        # 高频请求不能把包含附加额度的定时刷新一直推迟。
+        due = runtime.last_successful_refresh_at + interval
+        runtime.next_refresh_at = min(runtime.next_refresh_at, due) if from_header else due
         self._update_scheduler()
         return usage
 
@@ -686,6 +708,9 @@ class OAuthAccountPool:
                 record=record,
                 client=CodexClient(auth=auth, config=self.config.codex),
             )
+            runtime = self.runtimes[key]
+            runtime.client.on_attempt = partial(self._start_quota_attempt, runtime)
+            runtime.client.on_quota = partial(self._observe_quota, runtime)
             self._check_account_credentials(self.runtimes[key])
         self._update_scheduler()
 
@@ -706,6 +731,7 @@ class OAuthAccountPool:
             runtime.credentials_fingerprint = fingerprint
             runtime.auth_generation += 1
             runtime.models = AccountModels()
+            runtime.quota_history = QuotaHistory()
             runtime.next_refresh_at = 0
             if blocked:
                 runtime.status = "available"
@@ -716,6 +742,7 @@ class OAuthAccountPool:
         """立即隔离认证失败账号，保留启用设置供重新登录后恢复。"""
         runtime.credentials_fingerprint = None
         runtime.models = AccountModels()
+        runtime.quota_history = QuotaHistory()
         runtime.status = "login_required"
         runtime.last_error = "OAuth 凭据缺失或失效，请重新登录"
         runtime.auth_generation += 1
@@ -816,10 +843,46 @@ class OAuthAccountPool:
         upstream.pop("previous_response_id", None)
         return upstream
 
-    def _remember_response(self, response: dict[str, Any], account_key: str) -> None:
+    def _start_quota_attempt(self, runtime: AccountRuntime) -> None:
+        """同一请求的重试也要清除前一次响应头，并中断并发请求的校准。"""
+        self._set_request_account(runtime.record)
+        active = self.scheduler.active_snapshot()[1].get(runtime.record.key, 0)
+        runtime.quota_history.start(concurrent=active > 1)
+
+    def _observe_quota(self, runtime: AccountRuntime, snapshot: RequestQuota, fingerprint: str) -> None:
+        """请求上下文保存独立快照，账号状态仅接收当前有效授权的读数。"""
+        key = runtime.record.key
+        metadata = self._request_account.get()
+        if not metadata or metadata.get("account_key") != key or self.runtimes.get(key) is not runtime:
+            return
+        if runtime.credentials_fingerprint is None:
+            return
+        if fingerprint != runtime.credentials_fingerprint:
+            # 发请求前可能自动刷新了令牌，也可能是旧授权的响应迟到。
+            if not self._check_account_credentials(runtime) or fingerprint != runtime.credentials_fingerprint:
+                return
+        observed = runtime.quota_history.observe(snapshot)
+        self._request_account.set({**metadata, "quota": observed})
+        if runtime.status == "available" and runtime.record.enabled:
+            usage = merge_request_quota(runtime.usage, observed)
+            if usage is not None:
+                self._apply_usage(runtime, usage, from_header=True)
+
+    def _remember_response(
+        self, response: dict[str, Any], runtime: AccountRuntime, payload: dict[str, Any],
+    ) -> None:
+        """响应完成后才有真实 Tokens，估算只写到当前日志，绝不返回到模型响应。"""
         response_id = response.get("id")
         if isinstance(response_id, str) and response_id:
-            self.bindings.bind(response_id, account_key)
+            self.bindings.bind(response_id, runtime.record.key)
+        metadata = self._request_account.get() or {}
+        quota = metadata.get("quota")
+        model = payload.get("model")
+        if isinstance(quota, RequestQuota) and isinstance(model, str):
+            usage = extract_usage(response.get("usage"))
+            if usage:
+                enriched = runtime.quota_history.finish(quota, model, payload.get("service_tier"), usage["total"])
+                self._request_account.set({**metadata, "quota": enriched})
 
     def _set_request_account(self, record: OAuthAccountRecord) -> None:
         """把已选账户写入当前异步请求上下文。"""

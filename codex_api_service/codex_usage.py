@@ -12,6 +12,8 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from .request_quota import RequestQuota
+
 AppServerRpc = Callable[[str, float], Awaitable[dict[str, Any]]]
 
 APP_SERVER_TIMEOUT_SECONDS = 20.0
@@ -211,6 +213,29 @@ def summarize_codex_usage(payload: dict[str, Any]) -> dict[str, Any]:
             "balance": str(credits.get("balance") or "0"),
         },
     }
+
+
+def merge_request_quota(usage: dict[str, Any] | None, quota: RequestQuota) -> dict[str, Any] | None:
+    """仅覆盖响应头中有效的主额度，保留套餐、Credits、附加额度与另一窗口。"""
+    current = usage or summarize_codex_usage({})
+    limit = current.get("rateLimit", {})
+    windows = {w["limitWindowSeconds"]: w for w in limit.get("windows", [])}
+    updated = False
+    for sample in quota.windows:
+        seconds = sample.minutes * 60
+        old = windows.get(seconds, {})
+        old_reset = old.get("resetAt") or 0
+        reset = sample.reset_at or old_reset
+        # 同一周期的迟到响应不能增加余量。缺少重置时间时也不推断已进入新周期。
+        if reset < old_reset or (reset == old_reset and sample.remaining_percent > old.get("remainingPercent", 100)):
+            continue
+        window = _window(sample.kind, {"windowDurationMins": sample.minutes, "resetsAt": reset})
+        window.update(remainingPercent=sample.remaining_percent, usedPercent=100 - sample.remaining_percent)
+        windows[seconds] = window
+        updated = True
+    if not updated:
+        return None
+    return {**current, "rateLimit": {**limit, "windows": [windows[k] for k in sorted(windows)]}}
 
 
 async def _read_rate_limits_from_app_server(

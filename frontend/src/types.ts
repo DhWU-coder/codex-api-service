@@ -205,6 +205,20 @@ export type OAuthLoginSession = {
   accountKey: string | null;
 };
 
+// 余量是上游快照，变化和估算分别以对应窗口的总额度为基准。
+export type RequestQuota = {
+  observed_at: number;
+  previous_at: number | null;
+  windows: {
+    minutes: 300 | 10080;
+    remaining_percent: number;
+    reset_at: number | null;
+    change_pp: number | null;
+    estimate_pp: number | null;
+    samples: number;
+  }[];
+};
+
 // 请求日志列表中的单条元数据记录。
 export type RequestLogItem = {
   id: string;
@@ -224,4 +238,5 @@ export type RequestLogItem = {
   account_key?: string | null;
   account_alias?: string | null;
   client_ip?: string | null;
+  quota?: RequestQuota | null;
 };

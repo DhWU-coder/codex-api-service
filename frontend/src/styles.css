@@ -1317,6 +1317,7 @@ button:disabled {
 
 /* 虚拟日志表格自身承担横纵滚动，全部历史也只渲染可见行。 */
 .virtual-log-table {
+  --log-width: 1440px;
   height: min(608px, calc(100vh - 330px));
   min-height: 320px;
   margin: 8px 18px 18px;
@@ -1328,15 +1329,22 @@ button:disabled {
 /* 表头和数据行共用列宽，保持滚动前后严格对齐。 */
 .virtual-log-grid {
   display: grid;
-  grid-template-columns: 180px 185px 155px 80px 100px repeat(4, 80px) minmax(220px, 1fr);
+  grid-template-columns: 180px 165px 140px 76px 95px 76px 137px 173px repeat(3, 76px) minmax(170px, 1fr);
   align-items: center;
-  min-width: 1260px;
+  min-width: var(--log-width);
 }
 
 /* 全日期和 24 小时时间放在同一行，保持虚拟列表的固定行高。 */
 .log-timestamp {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+/* 两个窗口的百分比保持同行，兼容小数和低于显示精度的估算。 */
+.log-quota {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
 }
 
 /* 较长的接口和模型名可悬停查看全文，避免侵入相邻列。 */
@@ -1368,7 +1376,7 @@ button:disabled {
 /* 占位层只提供完整滚动高度，真实行使用绝对定位覆盖在对应位置。 */
 .virtual-log-spacer {
   position: relative;
-  min-width: 1260px;
+  min-width: var(--log-width);
 }
 
 .virtual-log-item {
@@ -1560,6 +1568,19 @@ th {
 
 .request-detail-wide {
   grid-column: 1 / -1;
+}
+
+/* 为两个额度窗口分组，保留已有详情抽屉的窄屏单列布局。 */
+.log-quota-window {
+  border-top: 1px solid var(--panel-border);
+  padding-top: 12px;
+}
+
+.log-quota-note {
+  margin: 0;
+  color: var(--page-muted);
+  font-size: 12px;
+  line-height: 1.65;
 }
 
 .request-detail-error {

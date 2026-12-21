@@ -64,6 +64,7 @@ import {
 } from "./modelRequestConfig";
 import { calculateVirtualLogWindow } from "./logVirtualization";
 import { formatLogTimestamp, logAccountId, logAccountOptions } from "./requestLogs";
+import { QuotaCells, QuotaDetails } from "./RequestQuota";
 import { ConnectionsPage } from "./ConnectionsPage";
 import type {
   AdminConfig,
@@ -1996,6 +1997,8 @@ export function App() {
                 <div role="columnheader">状态</div>
                 <div role="columnheader">耗时</div>
                 <div role="columnheader">Tokens</div>
+                <div role="columnheader" title="收到响应头时的剩余额度">剩余（5h / 周）</div>
+                <div role="columnheader" title="按历史 Tokens 比例粗估，点击查看快照和样本数">估算消耗（5h / 周）</div>
                 <div role="columnheader">输入</div>
                 <div role="columnheader">输出</div>
                 <div role="columnheader">推理</div>
@@ -2033,6 +2036,7 @@ export function App() {
                         </div>
                         <div role="cell">{item.duration_ms}ms</div>
                         <div role="cell">{item.usage?.total ?? "-"}</div>
+                        <QuotaCells quota={item.quota} />
                         <div role="cell">{item.usage?.input ?? "-"}</div>
                         <div role="cell">{item.usage?.output ?? "-"}</div>
                         <div role="cell">{item.usage?.reasoning ?? "-"}</div>
@@ -2806,6 +2810,8 @@ export function App() {
                   <div><span>推理</span><strong>{selectedLog.usage?.reasoning ?? "-"}</strong></div>
                 </div>
               </section>
+
+              {selectedLog.quota ? <QuotaDetails quota={selectedLog.quota} /> : null}
 
               {selectedLog.error ? (
                 <section className="request-detail-section request-detail-error">
