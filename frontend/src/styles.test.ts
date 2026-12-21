@@ -30,4 +30,10 @@ describe("console visual theme", () => {
     expect(styles).toContain("@keyframes request-log-drawer-in");
     expect(styles).not.toContain(".virtual-log-item .log-detail");
   });
+
+  it("让日志日期和时间保持在同一行", () => {
+    // 时间列的完整日期不能因屏幕变窄而换行，表格自身可以水平滚动。
+    expect(styles).toMatch(/\.log-timestamp\s*\{[^}]*white-space:\s*nowrap/);
+    expect(styles).toMatch(/\.virtual-log-table\s*\{[^}]*overflow:\s*auto/);
+  });
 });

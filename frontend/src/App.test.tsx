@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
 import { summarizeRequestLogs } from "./dashboard";
-import type { CodexUsageSnapshot, OAuthAccountsSnapshot } from "./types";
+import type { CodexUsageSnapshot, OAuthAccountsSnapshot, RequestLogItem } from "./types";
 
 // 管理接口的最小配置响应，保证 App 初始化时不会访问真实后端。
 const adminConfig = {
@@ -185,7 +185,7 @@ describe("App theme mode", () => {
   let modelEndpointAvailable = true;
   let healthResponse = adminHealth;
   let modelCatalogResponse = adminModelCatalog;
-  let requestLogsResponse = requestLogItems;
+  let requestLogsResponse: RequestLogItem[] = requestLogItems;
   let oauthLoginStartResponse: Record<string, unknown> | null = null;
   let oauthActiveLoginResponse: Record<string, unknown> | null = null;
   let oauthAccountsResponse = oauthAccountsStatus;
@@ -1372,12 +1372,100 @@ describe("App theme mode", () => {
     expect(await screen.findByText("medium")).toBeTruthy();
     expect(await screen.findByText("关闭")).toBeTruthy();
     expect(await screen.findByText("标准")).toBeTruthy();
-    expect(await screen.findByText("owner@example.com")).toBeTruthy();
+    expect(within(dialog).getByText("owner@example.com")).toBeTruthy();
     expect(await screen.findByText("本机（127.0.0.1）")).toBeTruthy();
     expect(screen.queryByText("request id")).toBeNull();
 
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "请求详情" })).toBeNull());
+  });
+
+  it("组合筛选账号、状态和关键字，同步统计及滚动位置", async () => {
+    // 改名前的失败请求应跟随同一个账号，切换筛选后关闭旧详情。
+    const [missing, owner] = requestLogItems;
+    requestLogsResponse = [
+      owner,
+      { ...owner, id: "failed", account_alias: "旧名称", status_code: 503, usage: null, path: "/v1/failed" },
+      { ...owner, id: "other", account_key: "account-b", account_alias: "账号 B", path: "/v1/other" },
+      missing
+    ];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    const account = await screen.findByRole("combobox", { name: "日志账号筛选" });
+    const ownerOption = await within(account).findByRole("option", { name: "owner@example.com" }) as HTMLOptionElement;
+    expect(within(account).getAllByRole("option")).toHaveLength(4);
+    const table = screen.getByRole("table", { name: "请求日志表格" });
+    fireEvent.scroll(table, { target: { scrollTop: 144 } });
+    fireEvent.click(within(table).getByText("/v1/other"));
+    expect(await screen.findByRole("dialog", { name: "请求详情" })).toBeTruthy();
+    fireEvent.change(account, { target: { value: ownerOption.value } });
+    expect(table.scrollTop).toBe(0);
+    expect(screen.queryByRole("dialog", { name: "请求详情" })).toBeNull();
+    expect(screen.getByText("2 条记录，1 条成功，20 tokens")).toBeTruthy();
+    expect(within(table).queryByText("/v1/other")).toBeNull();
+    expect(within(table).queryByText("/v1/chat/completions")).toBeNull();
+    const status = screen.getByLabelText("日志状态筛选");
+    fireEvent.change(status, { target: { value: "failed" } });
+    expect(screen.getByText("1 条记录，0 条成功，0 tokens")).toBeTruthy();
+    const search = screen.getByPlaceholderText("搜索日志");
+    fireEvent.change(search, { target: { value: "/v1/responses" } });
+    expect(within(table).queryAllByRole("cell")).toHaveLength(0);
+    fireEvent.change(search, { target: { value: "旧名称" } });
+    expect(within(table).getByText("/v1/failed")).toBeTruthy();
+    fireEvent.change(search, { target: { value: "" } });
+    fireEvent.change(status, { target: { value: "all" } });
+    const unknown = within(account).getByRole("option", { name: "未记录账号" }) as HTMLOptionElement;
+    fireEvent.change(account, { target: { value: unknown.value } });
+    expect(screen.getByText("1 条记录，1 条成功，40 tokens")).toBeTruthy();
+    fireEvent.change(account, { target: { value: "all" } });
+    expect(screen.getByText("4 条记录，3 条成功，80 tokens")).toBeTruthy();
+    expect(capturedRequests.filter((request) => request.url.startsWith("/admin/requests"))).toHaveLength(1);
+  });
+
+  it("区分同名账号，刷新保留选择，加载范围不再包含该账号时回到全部", async () => {
+    // 下拉框用账号键区分同名账号，只有别名的历史日志也能独立筛选。
+    const owner = requestLogItems[1];
+    requestLogsResponse = [
+      { ...owner, account_key: "123456aaaaaa" },
+      { ...owner, id: "second", account_key: "123456bbbbbb", path: "/second" },
+      { ...owner, id: "legacy", account_key: null, path: "/legacy" },
+      { ...owner, id: "key-only", account_key: "123456cccccc", account_alias: null, path: "/key-only" }
+    ];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    const filter = await screen.findByLabelText("日志账号筛选") as HTMLSelectElement;
+    const option = await within(filter).findByRole("option", { name: "owner@example.com（bbbbbb）" }) as HTMLOptionElement;
+    expect(within(filter).getByText("owner@example.com（aaaaaa）")).toBeTruthy();
+    expect(within(filter).getByText("owner@example.com（仅别名）")).toBeTruthy();
+    expect(within(filter).getByText("账号 cccccc")).toBeTruthy();
+    fireEvent.change(filter, { target: { value: option.value } });
+    expect(screen.getAllByRole("row")).toHaveLength(2);
+    expect(screen.getByText("/second")).toBeTruthy();
+    requestLogsResponse = [{ ...requestLogsResponse[1], path: "/updated" }, owner];
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText("/updated")).toBeTruthy();
+    expect(screen.queryByText("/v1/responses")).toBeNull();
+    requestLogsResponse = [owner];
+    fireEvent.change(screen.getByLabelText("日志加载数量"), { target: { value: "100" } });
+    expect(await screen.findByText("/v1/responses")).toBeTruthy();
+    expect(filter.value).toBe("all");
+  });
+
+  it("按本地时区在同一单元格展示日期和时间，跨日时与详情保持一致", async () => {
+    // 从本地午夜两侧生成真实 UTC 时间戳，测试不依赖运行机器的时区。
+    requestLogsResponse = [
+      { ...requestLogItems[0], timestamp: new Date(2026, 0, 2, 0, 3, 4).toISOString() },
+      { ...requestLogItems[1], timestamp: new Date(2026, 0, 1, 23, 59, 59).toISOString() }
+    ];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    const stamp = await screen.findByRole("cell", { name: "2026-01-02 00:03:04" });
+    expect(stamp.classList.contains("log-timestamp")).toBe(true);
+    expect(screen.getByRole("cell", { name: "2026-01-01 23:59:59" })).toBeTruthy();
+    expect(stamp.closest<HTMLElement>('[role="row"]')?.style.height).toBe("48px");
+    fireEvent.click(stamp);
+    const dialog = await screen.findByRole("dialog", { name: "请求详情" });
+    expect(within(dialog).getByText("2026-01-02 00:03:04")).toBeTruthy();
   });
 
   it("closes the request detail drawer from the close button and backdrop", async () => {

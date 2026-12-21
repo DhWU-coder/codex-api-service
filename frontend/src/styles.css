@@ -1283,13 +1283,26 @@ button:disabled {
   padding: 8px 18px 18px;
 }
 
-/* 日志筛选区提供文本搜索和状态过滤。 */
+/* 搜索框占用剩余宽度，长邮箱不能挤掉状态和加载数量。 */
 .log-controls {
   display: grid;
-  grid-template-columns: minmax(220px, 1fr) 180px 180px;
+  grid-template-columns: minmax(0, 1fr) minmax(210px, 30%) 130px 180px;
   gap: 10px;
   padding: 14px 18px 6px;
   border-bottom: 1px solid var(--panel-divider);
+}
+
+.log-controls > input,
+.log-controls > select {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+/* 中等宽度下两行排列，窄屏继续沿用单列布局。 */
+@media (max-width: 1100px) {
+  .log-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 /* 加载数量将说明和选择器收在同一控件内，避免占用额外纵向空间。 */
@@ -1315,9 +1328,22 @@ button:disabled {
 /* 表头和数据行共用列宽，保持滚动前后严格对齐。 */
 .virtual-log-grid {
   display: grid;
-  grid-template-columns: 120px 220px 180px 80px 100px repeat(4, 80px) minmax(220px, 1fr);
+  grid-template-columns: 180px 185px 155px 80px 100px repeat(4, 80px) minmax(220px, 1fr);
   align-items: center;
   min-width: 1260px;
+}
+
+/* 全日期和 24 小时时间放在同一行，保持虚拟列表的固定行高。 */
+.log-timestamp {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 较长的接口和模型名可悬停查看全文，避免侵入相邻列。 */
+.virtual-log-main .log-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 /* 表头固定在滚动容器顶部。 */

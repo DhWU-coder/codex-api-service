@@ -63,6 +63,7 @@ import {
   serializeModelRequestOverrides
 } from "./modelRequestConfig";
 import { calculateVirtualLogWindow } from "./logVirtualization";
+import { formatLogTimestamp, logAccountId, logAccountOptions } from "./requestLogs";
 import { ConnectionsPage } from "./ConnectionsPage";
 import type {
   AdminConfig,
@@ -781,6 +782,7 @@ export function App() {
   const [requestLogLimit, setRequestLogLimit] = useState<number | "all">(1000);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
   const [logSearch, setLogSearch] = useState("");
+  const [logAccountFilter, setLogAccountFilter] = useState("all");
   const [logStatusFilter, setLogStatusFilter] = useState("all");
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
   const [logScrollTop, setLogScrollTop] = useState(0);
@@ -903,6 +905,10 @@ export function App() {
       setIsLoadingLogs(true);
       const items = await fetchRequestLogs(apiKey, limit);
       setLogs(items);
+      // 加载范围变化时只保留仍有记录的账号，避免下拉框与表格筛选条件不一致。
+      setLogAccountFilter((current) =>
+        current !== "all" && items.some((item) => logAccountId(item) === current) ? current : "all"
+      );
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "请求日志读取失败");
     } finally {
@@ -1404,21 +1410,27 @@ export function App() {
     }
   }, [apiKey, loadHealth]);
 
+  // 下拉选项来自当前加载范围，关键字和状态筛选不会移除其他账号。
+  const logAccounts = useMemo(() => logAccountOptions(logs), [logs]);
+
   // 日志过滤只匹配元数据字段，仍然不读取或展示 prompt。
   const filteredLogs = useMemo(() => {
     const query = logSearch.trim().toLowerCase();
     return logs.filter((item) => {
+      if (logAccountFilter !== "all" && logAccountId(item) !== logAccountFilter) return false;
       const statusMatches =
         logStatusFilter === "all" ||
         (logStatusFilter === "success" && item.status_code < 400) ||
         (logStatusFilter === "failed" && item.status_code >= 400);
-      const queryText = [item.path, item.model, item.status_code, item.request_id, item.error]
+      if (!statusMatches) return false;
+      if (!query) return true;
+      const queryText = [item.path, item.model, item.status_code, item.request_id, item.error, item.account_alias]
         .filter((value) => value !== null && value !== undefined)
         .join(" ")
         .toLowerCase();
-      return statusMatches && (!query || queryText.includes(query));
+      return queryText.includes(query);
     });
-  }, [logSearch, logStatusFilter, logs]);
+  }, [logSearch, logAccountFilter, logStatusFilter, logs]);
 
   // 日志页摘要只统计当前已加载且经过筛选的明细。
   const loadedLogSummary = useMemo(
@@ -1446,7 +1458,7 @@ export function App() {
     if (logScrollRef.current) {
       logScrollRef.current.scrollTop = 0;
     }
-  }, [logSearch, logStatusFilter, logs]);
+  }, [logSearch, logAccountFilter, logStatusFilter, logs]);
 
   // 请求详情打开时支持 Escape 关闭，并在组件更新时清理监听。
   useEffect(() => {
@@ -1942,7 +1954,15 @@ export function App() {
                 onChange={(event) => setLogSearch(event.target.value)}
                 placeholder="搜索日志"
               />
-              <select value={logStatusFilter} onChange={(event) => setLogStatusFilter(event.target.value)}>
+              <select
+                aria-label="日志账号筛选"
+                value={logAccountFilter}
+                onChange={(event) => setLogAccountFilter(event.target.value)}
+              >
+                <option value="all">全部账号</option>
+                {logAccounts.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+              </select>
+              <select aria-label="日志状态筛选" value={logStatusFilter} onChange={(event) => setLogStatusFilter(event.target.value)}>
                 <option value="all">全部状态</option>
                 <option value="success">仅成功</option>
                 <option value="failed">仅失败</option>
@@ -2003,9 +2023,9 @@ export function App() {
                         }}
                         tabIndex={0}
                       >
-                        <div role="cell">{new Date(item.timestamp).toLocaleTimeString()}</div>
-                        <div role="cell">{item.path}</div>
-                        <div role="cell">{item.model || "-"}</div>
+                        <div role="cell" className="log-timestamp">{formatLogTimestamp(item.timestamp)}</div>
+                        <div role="cell" className="log-text" title={item.path}>{item.path}</div>
+                        <div role="cell" className="log-text" title={item.model || undefined}>{item.model || "-"}</div>
                         <div role="cell">
                           <span className={item.status_code < 400 ? "status-ok" : "status-fail"}>
                             {item.status_code}
@@ -2728,7 +2748,7 @@ export function App() {
               <section className="request-detail-section">
                 <h3>请求</h3>
                 <div className="request-detail-grid">
-                  <div><span>完整时间</span><strong>{new Date(selectedLog.timestamp).toLocaleString()}</strong></div>
+                  <div><span>完整时间</span><strong>{formatLogTimestamp(selectedLog.timestamp)}</strong></div>
                   <div><span>请求方法</span><strong>{selectedLog.method}</strong></div>
                   <div><span>接口</span><strong>{selectedLog.path}</strong></div>
                   <div><span>模型</span><strong>{selectedLog.model || "-"}</strong></div>
