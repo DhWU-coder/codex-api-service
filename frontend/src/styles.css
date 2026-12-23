@@ -1315,10 +1315,10 @@ button:disabled {
   font-size: 13px;
 }
 
-/* 虚拟日志表格自身承担横纵滚动，全部历史也只渲染可见行。 */
+/* 表格占满筛选栏下方的空间，虚拟占位层只决定滚动范围，不撑高面板。 */
 .virtual-log-table {
   --log-width: 1440px;
-  height: min(608px, calc(100vh - 330px));
+  flex: 1 1 0;
   min-height: 320px;
   margin: 8px 18px 18px;
   overflow: auto;

@@ -36,4 +36,11 @@ describe("console visual theme", () => {
     expect(styles).toMatch(/\.log-timestamp\s*\{[^}]*white-space:\s*nowrap/);
     expect(styles).toMatch(/\.virtual-log-table\s*\{[^}]*overflow:\s*auto/);
   });
+
+  it("让日志表格占满剩余高度，不随记录总量撑高面板", () => {
+    // 使用明确的零基准，避免高度上限或百分比基准将滚动交给整个页面。
+    const table = styles.match(/\.virtual-log-table\s*\{([^}]*)\}/)?.[1];
+    expect(table).toMatch(/flex:\s*1 1 0;/);
+    expect(table).not.toMatch(/(?:^|\s)(?:max-)?height:/);
+  });
 });

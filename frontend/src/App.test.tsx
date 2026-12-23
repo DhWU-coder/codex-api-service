@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
@@ -1509,6 +1509,44 @@ describe("App theme mode", () => {
     await screen.findByRole("dialog", { name: "请求详情" });
     fireEvent.mouseDown(screen.getByTestId("request-log-drawer-backdrop"));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "请求详情" })).toBeNull());
+  });
+
+  it("跟随日志表格的可见高度增减渲染行，滚动到底部后能切换页面", async () => {
+    // jsdom 不计算布局，模拟表头、表格净高度以及筛选栏换行产生的尺寸通知。
+    let notifyResize: () => void;
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { notifyResize = callback; }
+      observe = observe;
+      disconnect = disconnect;
+    });
+    requestLogsResponse = Array.from({ length: 100 }, (_, index) => ({
+      ...requestLogItems[0], id: `height_${index}`, path: `/log/${index}`
+    }));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    const table = await screen.findByRole("table", { name: "请求日志表格" });
+    expect(observe).toHaveBeenCalledWith(table);
+    await within(table).findByText("/log/0");
+    const header = within(table).getByRole("columnheader", { name: "时间" }).parentElement!;
+    Object.defineProperty(header, "offsetHeight", { value: 48 });
+    let height = 48 + 30 * 48;
+    Object.defineProperty(table, "clientHeight", { get: () => height });
+    act(() => notifyResize());
+    expect(within(table).getByText("/log/29")).toBeTruthy();
+    expect(within(table).queryByText("/log/39")).toBeNull();
+
+    height = 48 + 6 * 48;
+    act(() => notifyResize());
+    expect(within(table).queryByText("/log/29")).toBeNull();
+    fireEvent.scroll(table, { target: { scrollTop: 94 * 48 } });
+    expect(within(table).getByText("/log/99")).toBeTruthy();
+    expect(within(table).queryByText("/log/0")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "看板" }));
+    expect(disconnect).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "请求日志" }));
+    expect(await screen.findByText("/log/0")).toBeTruthy();
   });
 
   it("selects the request log count and virtualizes large results", async () => {

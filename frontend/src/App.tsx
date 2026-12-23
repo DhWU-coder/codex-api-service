@@ -787,9 +787,11 @@ export function App() {
   const [logStatusFilter, setLogStatusFilter] = useState("all");
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
   const [logScrollTop, setLogScrollTop] = useState(0);
+  const [logViewportHeight, setLogViewportHeight] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const chatStreamRef = useRef<HTMLDivElement | null>(null);
   const logScrollRef = useRef<HTMLDivElement | null>(null);
+  const logHeaderRef = useRef<HTMLDivElement | null>(null);
   const modelRequestDirtyRef = useRef(false);
   const oauthLoginPollRef = useRef<{ sessionId: string; token: number } | null>(null);
   const oauthLoginPollTokenRef = useRef(0);
@@ -1442,14 +1444,35 @@ export function App() {
     () => logs.find((item) => item.id === selectedLogId) || null,
     [logs, selectedLogId]
   );
+
+  // 固定表头占用可见高度，滚动距离则直接对应数据行偏移。切回日志页时重新读取两者。
+  useLayoutEffect(() => {
+    const table = logScrollRef.current;
+    const header = logHeaderRef.current;
+    if (!table || !header) return;
+    const measure = () => {
+      setLogViewportHeight(Math.max(0, table.clientHeight - header.offsetHeight));
+      setLogScrollTop(table.scrollTop);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    // 筛选栏换行也会改变表格高度，监听容器即可覆盖这类布局变化。
+    const observer = new ResizeObserver(measure);
+    observer.observe(table);
+    return () => observer.disconnect();
+  }, [activeTab]);
+
   const virtualLogWindow = useMemo(
     () =>
       calculateVirtualLogWindow({
         itemCount: filteredLogs.length,
         scrollTop: logScrollTop,
-        viewportHeight: 512
+        viewportHeight: logViewportHeight
       }),
-    [filteredLogs.length, logScrollTop]
+    [filteredLogs.length, logScrollTop, logViewportHeight]
   );
 
   // 日志集合或筛选条件变化后回到顶部，避免旧滚动位置落到空白区域。
@@ -1988,9 +2011,9 @@ export function App() {
               className="virtual-log-table"
               ref={logScrollRef}
               role="table"
-              onScroll={(event) => setLogScrollTop(Math.max(0, event.currentTarget.scrollTop - 48))}
+              onScroll={(event) => setLogScrollTop(event.currentTarget.scrollTop)}
             >
-              <div className="virtual-log-grid virtual-log-header" role="row">
+              <div className="virtual-log-grid virtual-log-header" ref={logHeaderRef} role="row">
                 <div role="columnheader">时间</div>
                 <div role="columnheader">接口</div>
                 <div role="columnheader">模型</div>
