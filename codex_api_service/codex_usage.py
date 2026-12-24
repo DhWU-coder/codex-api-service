@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +23,64 @@ APP_SERVER_CLOSE_TIMEOUT_SECONDS = 5.0
 PROCESS_EXIT_TIMEOUT_SECONDS = 2.0
 
 
+class UsageFailure(Enum):
+    """只允许这些固定原因出现在账号快照，禁止拼接上游错误或本机路径。"""
+
+    TIMEOUT = "额度读取超时"
+    NETWORK = "无法连接上游额度服务"
+    THROTTLED = "上游额度查询受限"
+    UNAVAILABLE = "上游额度服务暂不可用"
+    CLI = "无法启动 Codex CLI"
+    DISCONNECTED = "额度读取进程连接中断"
+    INVALID_RESPONSE = "额度响应格式异常"
+    RPC = "Codex 额度查询返回错误"
+    UNKNOWN = "额度读取失败"
+
+
 class CodexUsageFetchError(RuntimeError):
     """表示 Codex 额度状态不可用。"""
+
+    def __init__(
+        self, message: str = "Codex usage status unavailable", *, reason: UsageFailure = UsageFailure.UNKNOWN,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class CodexUsageAuthError(CodexUsageFetchError):
     """表示额度 RPC 明确要求重新登录，而非临时网络或服务故障。"""
+
+
+def usage_failure_reason(error: Exception) -> UsageFailure:
+    """在异常包装前区分本地进程、超时和连接故障，未知异常不透传正文。"""
+    if isinstance(error, CodexUsageFetchError):
+        return error.reason
+    if isinstance(error, TimeoutError):
+        return UsageFailure.TIMEOUT
+    if isinstance(error, (FileNotFoundError, PermissionError)):
+        return UsageFailure.CLI
+    if isinstance(error, (BrokenPipeError, ConnectionResetError, EOFError)):
+        return UsageFailure.DISCONNECTED
+    if isinstance(error, ConnectionError):
+        return UsageFailure.NETWORK
+    return UsageFailure.UNKNOWN
+
+
+def _rpc_failure_reason(code: object, text: str) -> UsageFailure:
+    """识别 RPC 的状态码和常见错误描述，仅返回分类。认证错误由调用方优先处理。"""
+    # 部分 CLI 版本使用通用负数 RPC 码，只在描述中保留 HTTP 状态。
+    status = re.search(r"\b(?:http(?: status)?|status(?: code)?)[ :=]+(408|429|5\d\d)\b", text)
+    if status:
+        code = int(status[1])
+    if code in (408, 504) or any(marker in text for marker in ("timed out", "timeout", "deadline exceeded")):
+        return UsageFailure.TIMEOUT
+    if code == 429 or "too many requests" in text or "rate limit exceeded" in text:
+        return UsageFailure.THROTTLED
+    if (isinstance(code, int) and 500 <= code < 600) or "server is overloaded" in text:
+        return UsageFailure.UNAVAILABLE
+    if any(marker in text for marker in ("connection refused", "connection reset", "dns error", "error sending request")):
+        return UsageFailure.NETWORK
+    return UsageFailure.RPC
 
 
 class CodexUsageSession:
@@ -47,7 +101,7 @@ class CodexUsageSession:
             async with asyncio.timeout(timeout):
                 return await self._read_rate_limits(client_version, timeout)
         except TimeoutError as error:
-            raise CodexUsageFetchError("Codex usage status unavailable") from error
+            raise CodexUsageFetchError(reason=UsageFailure.TIMEOUT) from error
 
     async def _read_rate_limits(self, client_version: str, timeout: float) -> dict[str, Any]:
         """在串行会话内读取，失效时最多重启一次。"""
@@ -82,7 +136,8 @@ class CodexUsageSession:
                 except Exception as error:
                     last_error = error
                     await self._stop_locked()
-            raise CodexUsageFetchError("Codex usage status unavailable") from last_error
+            reason = usage_failure_reason(last_error) if last_error else UsageFailure.UNKNOWN
+            raise CodexUsageFetchError(reason=reason) from last_error
 
     async def close(self) -> None:
         """有界关闭会话，锁被卡住时直接终止该会话持有的进程。"""
@@ -176,10 +231,14 @@ async def fetch_codex_usage_snapshot(
                 APP_SERVER_TIMEOUT_SECONDS,
                 account_home=account_home,
             )
-    except CodexUsageAuthError:
+    except CodexUsageFetchError:
         raise
     except Exception as error:  # pragma: no cover - 真实 app-server 异常依赖本机 Codex 安装。
-        raise CodexUsageFetchError("Codex usage status unavailable") from error
+        raise CodexUsageFetchError(reason=usage_failure_reason(error)) from error
+    if not isinstance(payload, dict) or not (
+        isinstance(payload.get("rateLimits"), dict) or isinstance(payload.get("rateLimitsByLimitId"), dict)
+    ):
+        raise CodexUsageFetchError(reason=UsageFailure.INVALID_RESPONSE)
     return summarize_codex_usage(payload)
 
 
@@ -255,7 +314,7 @@ async def _read_rate_limits_from_app_server(
 async def _send_rpc(process: asyncio.subprocess.Process, message: dict[str, Any]) -> None:
     """向 app-server 写入单行 JSON-RPC 请求。"""
     if process.stdin is None:
-        raise CodexUsageFetchError("Codex usage status unavailable")
+        raise CodexUsageFetchError(reason=UsageFailure.DISCONNECTED)
     process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
     await process.stdin.drain()
 
@@ -263,18 +322,18 @@ async def _send_rpc(process: asyncio.subprocess.Process, message: dict[str, Any]
 async def _read_rpc_result(process: asyncio.subprocess.Process, request_id: int, timeout: float) -> dict[str, Any]:
     """读取指定 JSON-RPC id 的响应，跳过通知消息。"""
     if process.stdout is None:
-        raise CodexUsageFetchError("Codex usage status unavailable")
+        raise CodexUsageFetchError(reason=UsageFailure.DISCONNECTED)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         remaining = max(0.1, deadline - time.monotonic())
         line = await asyncio.wait_for(process.stdout.readline(), timeout=remaining)
         if not line:
-            break
+            raise CodexUsageFetchError(reason=UsageFailure.DISCONNECTED)
         try:
             message = json.loads(line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if message.get("id") != request_id:
+        if not isinstance(message, dict) or message.get("id") != request_id:
             continue
         if "error" in message:
             detail = message["error"]
@@ -286,12 +345,12 @@ async def _read_rpc_result(process: asyncio.subprocess.Process, request_id: int,
             )):
                 # 原始 RPC 错误可能包含敏感内容，对外仅保留安全的错误类型。
                 raise CodexUsageAuthError("Codex account requires login")
-            raise CodexUsageFetchError("Codex usage status unavailable")
+            raise CodexUsageFetchError(reason=_rpc_failure_reason(code, text))
         result = message.get("result")
         if not isinstance(result, dict):
-            raise CodexUsageFetchError("Codex usage status unavailable")
+            raise CodexUsageFetchError(reason=UsageFailure.INVALID_RESPONSE)
         return result
-    raise CodexUsageFetchError("Codex usage status unavailable")
+    raise CodexUsageFetchError(reason=UsageFailure.TIMEOUT)
 
 
 async def _terminate_process(process: asyncio.subprocess.Process) -> None:

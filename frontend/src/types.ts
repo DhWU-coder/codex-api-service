@@ -183,6 +183,8 @@ export type OAuthAccountSnapshot = {
   nextRefreshAt: number;
   // 兼容旧后端；缺少成功时间时不把缓存误认为刚刚刷新。
   lastSuccessfulRefreshAt?: number;
+  // 单账号连续失败的刷新轮次，过期阈值由后端判断。
+  usageRefreshFailures?: number;
   usageStale?: boolean;
   usageRefreshing?: boolean;
 };

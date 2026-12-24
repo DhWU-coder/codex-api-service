@@ -642,6 +642,47 @@ async def test_refresh_account_uses_retry_backoff_and_keeps_last_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_refresh_failures_are_counted_once_per_round_and_clear_on_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """手动和自动刷新共享结果，暂时失败、过期和恢复均不影响缓存调度。"""
+    pool = make_account_pool(tmp_path, SuccessfulAccountClient())
+    pool._rebuild_runtimes()
+    runtime = pool.runtimes["account-a"]
+    previous = usage_snapshot(85)
+    pool._apply_usage(runtime, previous)
+    calls = 0
+
+    async def fetch(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)
+        if calls == 4:
+            return usage_snapshot(79)
+        raise ConnectionRefusedError("private-upstream-secret")
+
+    monkeypatch.setattr(oauth_pool_module, "fetch_codex_usage_snapshot", fetch)
+    monkeypatch.setattr(oauth_pool_module, "_codex_client_version", lambda: "test")
+    try:
+        for count in (1, 2, 3):
+            await asyncio.gather(pool.refresh_account("account-a"), pool.refresh_enabled_accounts())
+            account = pool.snapshot()["accounts"][0]
+            assert calls == account["usageRefreshFailures"] == count
+            assert account["usageStale"] is (count >= 3)
+            assert account["lastError"] == "无法连接上游额度服务"
+            assert "private-upstream-secret" not in json.dumps(account)
+            assert runtime.usage is previous and account["status"] == "available" and account["weight"] > 0
+        await pool.refresh_account("account-a")
+        account = pool.snapshot()["accounts"][0]
+        assert account["usageRefreshFailures"] == 0 and account["lastError"] is None
+        assert not account["usageStale"] and account["usage"] == usage_snapshot(79)
+        await pool.refresh_account("account-a")
+        assert pool.snapshot()["accounts"][0]["usageRefreshFailures"] == 1
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
 async def test_snapshot_share_excludes_accounts_that_cannot_be_dispatched(tmp_path: Path) -> None:
     """验证停用或限流账号不会占用预计调度占比分母。"""
     pool = OAuthAccountPool(
@@ -833,10 +874,12 @@ async def test_refresh_timeout_isolates_bad_account_and_recovers(
         snapshot = await asyncio.wait_for(batch, timeout=0.3)
         accounts = {item["key"]: item for item in snapshot["accounts"]}
         assert pool.runtimes["account-a"].usage is previous
-        assert accounts["account-a"]["usageStale"]
+        assert not accounts["account-a"]["usageStale"]
+        assert accounts["account-a"]["usageRefreshFailures"] == 1
         assert "超时" in accounts["account-a"]["lastError"]
         assert accounts[good.key]["lastSuccessfulRefreshAt"] > 0
         assert not accounts[good.key]["usageStale"]
+        assert accounts[good.key]["usageRefreshFailures"] == 0
         assert "account-a" not in pool._usage_sessions
         assert bad_session.close_count == 1
 
@@ -846,6 +889,7 @@ async def test_refresh_timeout_isolates_bad_account_and_recovers(
         account = next(item for item in pool.snapshot()["accounts"] if item["key"] == "account-a")
         assert account["usage"]["rateLimit"]["windows"][0]["remainingPercent"] == 98
         assert account["lastError"] is None
+        assert account["usageRefreshFailures"] == 0
         assert not account["usageStale"]
     finally:
         await pool.close()

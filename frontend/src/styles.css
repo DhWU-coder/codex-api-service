@@ -39,6 +39,7 @@
   --secondary-border: #ccd8eb;
   --danger-bg: #fff0ed;
   --danger-text: #9a2f25;
+  --warning-text: #8a5600;
   --table-border: #dce5f1;
   --table-head: #647087;
   --status-ok-bg: #e9f5ff;
@@ -99,6 +100,7 @@
   --secondary-border: #2a3b59;
   --danger-bg: #331920;
   --danger-text: #ffb4aa;
+  --warning-text: #facc58;
   --table-border: #1f2c43;
   --table-head: #95a6c0;
   --status-ok-bg: #122542;
@@ -2184,17 +2186,24 @@ th {
   min-width: 240px;
 }
 
-/* 成功更新时间与过期提示使用独立行，窄屏允许自然换行。 */
+/* 两个页面共用额度提示，保留上次成功时间，窄屏允许原因和次数自然换行。 */
 .quota-freshness {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 6px 12px;
   color: var(--page-muted);
   font-size: 13px;
 }
 
-.quota-freshness strong {
+.quota-freshness strong,
+.quota-freshness .quota-error,
+.status-badge.login-required {
   color: var(--danger-text);
+}
+
+/* 前两次失败使用提示色，避免与持续过期和登录失效混淆。 */
+.quota-freshness .quota-retry {
+  color: var(--warning-text);
 }
 
 .oauth-quota-visual-head {

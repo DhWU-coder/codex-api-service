@@ -833,6 +833,63 @@ describe("App theme mode", () => {
     expect(await screen.findByText("67%")).toBeTruthy();
   });
 
+  it.each(["OAuth 账号", "额度状态"])("%s 对暂时失败标黄，连续失败标红，成功后移除提示", async (page) => {
+    // 保留上次余量，重试期间只展示一条明确提示，不重复显示红色错误和刷新中。
+    const snapshot = (failures: number, stale: boolean): OAuthAccountsSnapshot => ({
+      ...oauthAccountsStatus,
+      accounts: oauthAccountsStatus.accounts.map((account) => ({
+        ...account, usageRefreshFailures: failures, usageStale: stale, usageRefreshing: failures === 1,
+        lastError: "额度读取超时"
+      }))
+    });
+    oauthAccountsResponse = snapshot(1, false);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: page }));
+    const retry = await screen.findByText("刷新失败，自动重试中");
+    expect(retry.classList.contains("quota-retry")).toBe(true);
+    expect(screen.getByText("连续失败 1 次")).toBeTruthy();
+    expect(screen.getByText("额度读取超时").classList.contains("quota-retry")).toBe(true);
+    expect(screen.queryByText("数据已过期")).toBeNull();
+    expect(screen.queryByText("刷新中…")).toBeNull();
+    expect(screen.getAllByText("67%").length).toBeGreaterThan(0);
+
+    oauthAccountsRefreshResponse = snapshot(3, true);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText("数据已过期")).toBeTruthy();
+    expect(screen.getByText("连续失败 3 次")).toBeTruthy();
+    expect(screen.getByText("额度读取超时").classList.contains("quota-error")).toBe(true);
+    expect(screen.queryByText("刷新失败，自动重试中")).toBeNull();
+
+    oauthAccountsRefreshResponse = oauthAccountsStatus;
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(screen.queryByText("数据已过期")).toBeNull());
+    expect(screen.queryByText("额度读取超时")).toBeNull();
+    expect(screen.queryByText(/连续失败/)).toBeNull();
+  });
+
+  it.each(["OAuth 账号", "额度状态"])("%s 无快照时区分首次读取、临时失败和登录失效", async (page) => {
+    // 尚未成功读取的账号也要能看到原因，不能被筛掉或显示其他账号的缓存。
+    const base = { ...oauthAccountsStatus.accounts[0], lastSuccessfulRefreshAt: 0, usage: null };
+    oauthAccountsResponse = {
+      ...oauthAccountsStatus,
+      accounts: [
+        { ...base, status: "login_required", usageStale: true, lastError: "OAuth 凭据缺失或失效" },
+        { ...base, key: "b", alias: "账号 B", usageRefreshFailures: 2, lastError: "上游额度查询受限" },
+        { ...base, key: "c", alias: "账号 C", usageRefreshing: true }
+      ]
+    };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: page }));
+    expect((await screen.findByText("需要重新登录")).classList.contains("login-required")).toBe(true);
+    expect(screen.getByText("OAuth 凭据缺失或失效")).toBeTruthy();
+    expect(screen.getByText("刷新失败，自动重试中")).toBeTruthy();
+    expect(screen.getByText("上游额度查询受限")).toBeTruthy();
+    expect(screen.getByText("刷新中…")).toBeTruthy();
+    expect(screen.getAllByText(/尚未成功刷新/)).toHaveLength(3);
+    expect(screen.queryByText("数据已过期")).toBeNull();
+    expect(capturedRequests.some((request) => request.url === "/admin/codex/usage")).toBe(false);
+  });
+
   it("shows scaled decimal weight and the five-hour reset time", async () => {
     // 账号卡片应该使用易读权重，并直接展示主额度重置时间。
     render(<App />);

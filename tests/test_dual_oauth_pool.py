@@ -296,6 +296,34 @@ async def test_quota_auth_failure_falls_back_and_reads_backup_profile_home(
 
 
 @pytest.mark.asyncio
+async def test_quota_failure_feedback_resets_on_auth_fallback_and_login_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """切换授权重新计数，全部失效后只保留登录提示，不能继续显示临时重试。"""
+    pool, key = await dual_pool(tmp_path)
+    results = iter([TimeoutError(), TimeoutError(), CodexUsageAuthError(), TimeoutError(), CodexUsageAuthError()])
+
+    async def failing_fetch(**_kwargs: Any) -> dict:
+        raise next(results)
+
+    monkeypatch.setattr(pool_module, "fetch_codex_usage_snapshot", failing_fetch)
+    monkeypatch.setattr(pool_module, "_codex_client_version", lambda: "test")
+    try:
+        for count in (1, 2, 1):
+            await pool.refresh_account(key)
+            account = pool.snapshot()["accounts"][0]
+            assert account["status"] == "available" and not account["usageStale"]
+            assert account["usageRefreshFailures"] == count
+        assert account["source"] == "codex-cli"
+        await pool.refresh_account(key)
+        account = pool.snapshot()["accounts"][0]
+        assert account["status"] == "login_required" and account["usageRefreshFailures"] == 0
+        assert "重新登录" in account["lastError"]
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
 async def test_quota_refresh_during_native_token_rotation_returns_fresh_data_immediately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

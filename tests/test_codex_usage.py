@@ -11,6 +11,7 @@ import codex_api_service.codex_usage as codex_usage
 from codex_api_service.codex_usage import (
     CodexUsageAuthError,
     CodexUsageFetchError,
+    UsageFailure,
     fetch_codex_usage_snapshot,
     summarize_codex_usage,
 )
@@ -32,6 +33,42 @@ async def test_quota_rpc_classifies_only_explicit_auth_failures(detail: dict, au
         await codex_usage._read_rpc_result(process, 1, 1)
     assert isinstance(caught.value, CodexUsageAuthError) is auth_error
     assert str(caught.value) in {"Codex account requires login", "Codex usage status unavailable"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "message", "reason"), [
+    (429, "too many requests", UsageFailure.THROTTLED),
+    (503, "unavailable", UsageFailure.UNAVAILABLE),
+    (-32000, "request timed out", UsageFailure.TIMEOUT),
+    (-32000, "unexpected status 502 Bad Gateway", UsageFailure.UNAVAILABLE),
+    (-32000, "error sending request", UsageFailure.NETWORK),
+    (-32000, "other failure", UsageFailure.RPC),
+])
+async def test_quota_rpc_returns_safe_reason(code: int, message: str, reason: UsageFailure) -> None:
+    """RPC 错误仅保留固定分类，嵌套的地址或凭据不得出现在公开原因中。"""
+    process = FakeAppServerProcess()
+    detail = {"code": code, "message": message, "data": "https://private.test/?key=secret"}
+    process.stdout.lines.put_nowait((json.dumps({"id": 9, "error": detail}) + "\n").encode())
+
+    async def rpc(_version: str, _timeout: float) -> dict[str, Any]:
+        return await codex_usage._read_rpc_result(process, 9, 1)
+
+    with pytest.raises(CodexUsageFetchError) as caught:
+        await fetch_codex_usage_snapshot(client_version="test", app_server_rpc=rpc)
+    assert caught.value.reason is reason
+    assert "secret" not in str(caught.value)
+    assert "private" not in caught.value.reason.value
+
+
+@pytest.mark.asyncio
+async def test_quota_missing_payload_is_not_a_successful_refresh() -> None:
+    """无额度字段的返回值不能清除之前的错误并覆盖缓存。"""
+    async def empty_rpc(_version: str, _timeout: float) -> dict:
+        return {}
+
+    with pytest.raises(CodexUsageFetchError) as caught:
+        await fetch_codex_usage_snapshot(client_version="test", app_server_rpc=empty_rpc)
+    assert caught.value.reason is UsageFailure.INVALID_RESPONSE
 
 
 class FakeAppServerStdout:
@@ -341,6 +378,7 @@ async def test_usage_session_returns_safe_error_after_second_failure(
 
     assert create_count == 2
     assert "refresh-test-secret" not in str(error.value)
+    assert error.value.reason is UsageFailure.DISCONNECTED
     assert all(process.terminated for process in created)
 
 
@@ -390,8 +428,9 @@ async def test_usage_session_bounds_lock_wait_and_can_close_blocked_session(
     await session._lock.acquire()
     try:
         async with asyncio.timeout(0.2):
-            with pytest.raises(CodexUsageFetchError):
+            with pytest.raises(CodexUsageFetchError) as error:
                 await session.read_rate_limits("test", 0.01)
+            assert error.value.reason is UsageFailure.TIMEOUT
             await session.close()
         assert process.terminated
     finally:

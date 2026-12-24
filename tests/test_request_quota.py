@@ -248,6 +248,35 @@ async def test_slow_rpc_keeps_new_header_and_restores_other_fields(service, monk
 
 
 @pytest.mark.asyncio
+async def test_newer_header_clears_failures_even_if_pending_refresh_times_out(service, monkeypatch):
+    """新响应头先恢复额度时，旧查询的失败不能再增加失败次数。"""
+    pool, runtime, responses, client = service
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def timeout(**kwargs):
+        waiting.set()
+        await release.wait()
+        raise TimeoutError("private details")
+
+    monkeypatch.setattr("codex_api_service.oauth_pool.fetch_codex_usage_snapshot", timeout)
+    monkeypatch.setattr("codex_api_service.oauth_pool._codex_client_version", lambda: "1.2.3")
+    runtime.usage_refresh_failures = 3
+    runtime.last_error = "额度读取超时"
+    task = asyncio.create_task(pool.refresh_account(runtime.record.key))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        responses.append(httpx.Response(200, headers=headers(12), json=completed()))
+        await client.post("/v1/responses", json={"input": "test"})
+        assert runtime.usage_refresh_failures == 0 and runtime.last_error is None
+    finally:
+        release.set()
+        await task
+    account = (await client.get("/admin/oauth/accounts")).json()["accounts"][0]
+    assert account["usageRefreshFailures"] == 0 and not account["usageStale"]
+    assert account["lastError"] is None and account["usage"]["rateLimit"]["windows"][0]["remainingPercent"] == 88
+
+
+@pytest.mark.asyncio
 async def test_old_authorization_cannot_restore_quota_after_logout(service):
     """失效授权的迟到响应不能恢复账号，也不能把旧快照带进下一次请求。"""
     pool, runtime, responses, client = service

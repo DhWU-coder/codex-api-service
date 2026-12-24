@@ -102,9 +102,24 @@ function formatClientIp(clientIp: string | null | undefined): string {
   return isLoopback ? `本机（${normalized}）` : normalized;
 }
 
-// 认证失效在账号页、额度页和负载页统一显示，避免仍被理解成可用账号。
+// 账号级认证状态独立于某一个 Web 或 CLI 来源的状态。
+function needsOAuthLogin(status: string): boolean {
+  return status === "login_required" || status === "auth_error";
+}
+
 function formatOAuthAccountStatus(status: string): string {
-  return status === "login_required" || status === "auth_error" ? "需要重新登录" : status;
+  return needsOAuthLogin(status) ? "需要重新登录" : status;
+}
+
+// 账号页和额度页统一突出需要手动处理的登录问题。
+function AccountStatus({ account }: { account: OAuthAccountSnapshot }) {
+  const tone = account.enabled && needsOAuthLogin(account.status) ? "login-required"
+    : account.enabled && account.status === "available" ? "ok" : "warning";
+  return (
+    <span className={`status-badge ${tone}`}>
+      {account.enabled ? formatOAuthAccountStatus(account.status) : "已停用"}
+    </span>
+  );
 }
 
 // 来源状态表示本地凭据是否保存或已被拒绝，不承诺上游仍然有效。
@@ -637,13 +652,20 @@ function accountCardUsageWindow(account: OAuthAccountSnapshot) {
 }
 
 function QuotaFreshness({ account }: { account: OAuthAccountSnapshot }) {
-  // 成功更新时间与额度重置时间分别展示，避免旧缓存看起来始终有效。
+  // 登录失效优先显示账号状态。初次读取尚无快照时不能把不存在的数据标成过期。
   const updatedAt = account.lastSuccessfulRefreshAt || 0;
+  const loginRequired = needsOAuthLogin(account.status);
+  const failures = account.usageRefreshFailures ?? 0;
+  const stale = !loginRequired && account.usageStale && (updatedAt > 0 || failures > 0);
+  const retrying = !loginRequired && failures > 0 && !stale;
   return (
-    <p className="quota-freshness">
+    <p className="quota-freshness" role="status">
       <span>额度更新：{updatedAt ? formatResetTime(updatedAt) : "尚未成功刷新"}</span>
-      {(account.usageStale ?? !updatedAt) ? <strong>数据已过期</strong> : null}
-      {account.usageRefreshing ? <span>刷新中…</span> : null}
+      {retrying ? <strong className="quota-retry">刷新失败，自动重试中</strong> : null}
+      {stale ? <strong>{updatedAt ? "数据已过期" : "暂时无法获取额度"}</strong> : null}
+      {!loginRequired && failures > 0 ? <span>连续失败 {failures} 次</span> : null}
+      {account.lastError ? <span className={retrying ? "quota-retry" : "quota-error"}>{account.lastError}</span> : null}
+      {!loginRequired && !retrying && account.usageRefreshing ? <span>刷新中…</span> : null}
     </p>
   );
 }
@@ -1675,13 +1697,13 @@ export function App() {
               setActiveTab("usage-status");
               void (async () => {
                 const accounts = await fetchOAuthAccounts(apiKey).catch(() => null);
-                if (accounts) {
-                  setOauthAccounts(accounts);
-                  // 同步读取兼容接口，保留旧版控制台和已有集成的请求行为；多账号页面仍以账号快照为展示源。
-                  void loadCodexUsage();
-                } else {
-                  void loadCodexUsage();
+                if (accounts) setOauthAccounts(accounts);
+                // 全部账号尚无快照时，兼容接口会返回 502，直接展示各账号的实际原因。
+                if (accounts?.accounts.length && !accounts.accounts.some((account) => account.usage)) {
+                  setCodexUsageError("");
+                  return;
                 }
+                void loadCodexUsage();
               })();
             }}
           >
@@ -2405,9 +2427,7 @@ export function App() {
                         <p>{formatPlanType(account.usage?.planType || "未知套餐")} · {account.authorizations && !account.authorizations.some((item) => item.active)
                           ? "无可用授权" : `当前授权 ${formatAuthorizationSource(account.source)}`}</p>
                       </div>
-                      <span className={`status-badge ${account.status === "available" ? "ok" : "warning"}`}>
-                        {account.enabled ? formatOAuthAccountStatus(account.status) : "已停用"}
-                      </span>
+                      <AccountStatus account={account} />
                     </div>
                     <AccountAuthorizations account={account} />
                     <div className="oauth-account-metrics">
@@ -2419,7 +2439,6 @@ export function App() {
                       <span><span className="metric-label">{primaryWindow?.label || "额度"} 重置</span><strong>{formatResetTime(primaryWindow?.resetAt || 0)}</strong></span>
                     </div>
                     <QuotaFreshness account={account} />
-                    {account.lastError ? <div className="field-error">{account.lastError}</div> : null}
                     <div className="oauth-account-footer">
                       {primaryWindow ? (
                         <div className="oauth-quota-visual">
@@ -2606,28 +2625,20 @@ export function App() {
               </div>
             ) : null}
 
-            {oauthAccounts?.accounts?.some((account) => account.usage) ? (
+            {oauthAccounts?.accounts.length ? (
               <div className="codex-usage-page">
                 <section className="codex-usage-summary">
                   <div><span>启用账号</span><strong>{oauthAccounts.accounts.filter((item) => item.enabled).length}</strong></div>
                   <div><span>可调度账号</span><strong>{oauthAccounts.accounts.filter((item) => item.enabled && item.status === "available").length}</strong></div>
                   <div><span>全局当前并发</span><strong>{oauthAccounts.globalCurrentConcurrency}</strong></div>
                 </section>
-                {oauthAccounts.accounts.filter((account) => account.usage).map((account) => (
+                {oauthAccounts.accounts.map((account) => (
                   <section className="codex-account-usage" key={account.key}>
                     <div className="oauth-account-head">
                       <div><h3>{account.alias}</h3><p><strong>{formatPlanType(account.usage?.planType || "-")}</strong> · 预计占比 {Math.round(account.estimatedShare * 100)}%</p></div>
-                      <span className={`status-badge ${account.enabled && account.status === "available" ? "ok" : "warning"}`}>
-                        {account.enabled ? formatOAuthAccountStatus(account.status) : "已停用"}
-                      </span>
+                      <AccountStatus account={account} />
                     </div>
                     <QuotaFreshness account={account} />
-                    {account.lastError ? (
-                      <div className="banner error">
-                        <AlertTriangle size={18} />
-                        {account.lastError}
-                      </div>
-                    ) : null}
                     {account.usage ? (
                       <UsageLimitCard
                         detailLabel={`查看 ${account.alias} Codex 主额度详情`}

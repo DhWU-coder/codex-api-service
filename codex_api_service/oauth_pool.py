@@ -15,7 +15,9 @@ from typing import Any
 from .account_models import AccountModels, fetch_account_models
 from .auth import OAuthLoginRequired, credentials_expired_or_near
 from .codex_client import CodexClient, CodexHTTPStatusError, _codex_client_version
-from .codex_usage import CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot, merge_request_quota
+from .codex_usage import (
+    CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot, merge_request_quota, usage_failure_reason,
+)
 from .config import AppConfig
 from .model_catalog import ModelCatalogEntry, ModelCatalogSnapshot
 from .oauth_accounts import OAuthAccountRecord, OAuthAccountStore
@@ -32,6 +34,7 @@ from .response_bindings import ResponseBindingStore
 from .usage_log import extract_usage
 
 ACCOUNT_REFRESH_TIMEOUT_SECONDS = 30.0
+USAGE_STALE_AFTER_FAILURES = 3
 SESSION_CLEANUP_TIMEOUT_SECONDS = 10.0
 SYNC_TIMEOUT_SECONDS = 5.0
 BACKGROUND_POLL_SECONDS = 5.0
@@ -57,12 +60,21 @@ class AccountRuntime:
     last_error: str | None = None
     next_refresh_at: float = 0.0
     last_successful_refresh_at: float = 0.0
+    # 同一轮的会话重试和并发等待者共享一次结果，计数只属于当前授权。
+    usage_refresh_failures: int = 0
     # 指纹仅用于检测凭据变更，不包含明文令牌，也不出现在管理接口或日志中。
     credentials_fingerprint: str | None = field(default=None, repr=False)
     auth_generation: int = 0
     reset_usage_session: bool = False
     models: AccountModels = field(default_factory=AccountModels)
     quota_history: QuotaHistory = field(default_factory=QuotaHistory)
+
+    def usage_stale(self, now: float) -> bool:
+        """短暂失败先提示重试，保留后台长期未按计划刷新的过期检测。"""
+        if self.usage_refresh_failures >= USAGE_STALE_AFTER_FAILURES:
+            return True
+        # 首次读取和授权切换时，尚未安排下一次刷新，不能据此判断后台停滞。
+        return self.next_refresh_at > 0 and now > self.next_refresh_at + 30
 
 
 class OAuthAccountPool:
@@ -492,6 +504,7 @@ class OAuthAccountPool:
         if runtime is None:
             return None
         generation = runtime.auth_generation
+        before = runtime.usage
         try:
             self._check_account_credentials(runtime)
             generation = runtime.auth_generation
@@ -500,6 +513,7 @@ class OAuthAccountPool:
                     self._check_account_credentials(runtime)
                     fingerprint = runtime.credentials_fingerprint
                     attempt_generation = runtime.auth_generation
+                    before = runtime.usage
                     try:
                         usage = await self._refresh_account_once(key)
                         if usage is None and runtime.status == "available" and runtime.auth_generation != attempt_generation:
@@ -518,7 +532,10 @@ class OAuthAccountPool:
                 return None
         except Exception as error:
             if self._refresh_is_current(runtime, generation):
-                runtime.last_error = "额度读取超时，稍后自动重试" if isinstance(error, TimeoutError) else "额度读取失败"
+                # 等待 RPC 时若已收到有效响应头，迟到的异常不能让更新后的额度重新报错。
+                if runtime.usage is before:
+                    runtime.usage_refresh_failures += 1
+                    runtime.last_error = usage_failure_reason(error).value
                 runtime.next_refresh_at = time.time() + 30
             # 不透传原始异常，避免把上游凭据或响应内容写进管理接口。
             session = self._usage_sessions.pop(key, None)
@@ -589,6 +606,7 @@ class OAuthAccountPool:
             usage = {**usage, "rateLimit": {**usage["rateLimit"], "allowed": False, "limitReached": True}}
         runtime.usage = usage
         runtime.last_successful_refresh_at = time.time()
+        runtime.usage_refresh_failures = 0
         runtime.status = "available" if usage.get("rateLimit", {}).get("allowed", True) else "rate_limited"
         runtime.last_error = None
         interval = 30 if remaining < 5 else 60 if remaining < 10 else 300
@@ -656,12 +674,8 @@ class OAuthAccountPool:
                     "estimatedShare": weights.get(record.key, 0.0) / weight_total,
                     "nextRefreshAt": runtime.next_refresh_at if runtime else 0,
                     "lastSuccessfulRefreshAt": runtime.last_successful_refresh_at if runtime else 0,
-                    "usageStale": (
-                        runtime is None
-                        or not runtime.last_successful_refresh_at
-                        or runtime.last_error is not None
-                        or time.time() > runtime.next_refresh_at + 30
-                    ),
+                    "usageRefreshFailures": runtime.usage_refresh_failures if runtime else 0,
+                    "usageStale": runtime is None or runtime.usage_stale(now),
                     "usageRefreshing": record.key in self._refresh_tasks and not self._refresh_tasks[record.key].done(),
                 }
             )
@@ -733,9 +747,11 @@ class OAuthAccountPool:
             runtime.models = AccountModels()
             runtime.quota_history = QuotaHistory()
             runtime.next_refresh_at = 0
+            if blocked or runtime.usage_refresh_failures:
+                runtime.usage_refresh_failures = 0
+                runtime.last_error = None
             if blocked:
                 runtime.status = "available"
-                runtime.last_error = None
         return True
 
     def _mark_login_required(self, runtime: AccountRuntime) -> None:
@@ -744,6 +760,7 @@ class OAuthAccountPool:
         runtime.models = AccountModels()
         runtime.quota_history = QuotaHistory()
         runtime.status = "login_required"
+        runtime.usage_refresh_failures = 0
         runtime.last_error = "OAuth 凭据缺失或失效，请重新登录"
         runtime.auth_generation += 1
         runtime.reset_usage_session = True
