@@ -1484,6 +1484,36 @@ describe("App theme mode", () => {
     expect(drawer.getByText("约 <0.001%（6 条样本）")).toBeTruthy();
   });
 
+  it("仅缩写 Tokens 纵轴，统计卡片和周期明细保留千分位数字", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    await screen.findByRole("option", { name: "owner@example.com" });
+    // 用同一账号的两种窗口覆盖百万与十亿刻度，缩短日期范围后再验证千级刻度。
+    const now = new Date(2026, 11, 25, 12).getTime() / 1000;
+    const cycle = (minutes: number, start: number, total: number) => ({
+      minutes, start_at: start, end_at: start + minutes * 60, requests: 1, successes: 1,
+      reported: 1, estimated: 0, estimate_pp: null, observed_pp: 5,
+      usage: { total, input: total - 833, output: 833, cached: 0, reasoning: 0 }
+    });
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
+      as_of: now, accounts: [{ key: "account-a", cycles: [
+        cycle(300, now - 86400, 2623966), cycle(300, now - 3600, 173048),
+        cycle(10080, now - 86400, 1250000000)
+      ] }]
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "请求统计" }));
+    const chart = within(await screen.findByLabelText("5h 周期图"));
+    expect(chart.getByText("2.62M")).toBeTruthy();
+    expect(chart.getByText("1.31M")).toBeTruthy();
+    expect(chart.getByText("0")).toBeTruthy();
+    expect(within(screen.getByLabelText("Weekly 周期图")).getByText("1.25B")).toBeTruthy();
+    expect(within(screen.getByLabelText("当前 Weekly 周期")).getByText("1,250,000,000")).toBeTruthy();
+    fireEvent.mouseEnter(chart.getAllByRole("button")[0]);
+    expect(chart.getByText(/Tokens 2,623,966/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("图表日期范围"), { target: { value: "1" } });
+    expect(within(screen.getByLabelText("5h 周期图")).getByText("173.05K")).toBeTruthy();
+  });
+
   it("整页切换请求统计，按账号查看各轮用量后恢复日志筛选与滚动位置", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));

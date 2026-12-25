@@ -18,6 +18,9 @@ const metrics = {
 type Metric = keyof typeof metrics;
 type Period = { from: number; until: number };
 
+// 只有 Tokens 纵轴使用 K、M、B 缩写，卡片、悬停明细和读屏说明保留千分位完整数字。
+const tokenAxis = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
+
 function stamp(seconds: number) {
   return formatLogTimestamp(new Date(seconds * 1000).toISOString());
 }
@@ -128,8 +131,8 @@ function CycleChart({ label, cycles, metric, now, period }: ChartProps) {
     if (scroll.current && followLatest.current) scroll.current.scrollLeft = scroll.current.scrollWidth;
   }, [rows.at(-1)?.end_at, rows.length]);
 
-  const valueLabel = (value: number | null) =>
-    value === null ? "—" : quota ? percent(value) : formatCompactNumber(value);
+  const axisLabel = (value: number) =>
+    metric === "Tokens" ? tokenAxis.format(value) : quota ? percent(value) : formatCompactNumber(value);
   return (
     <section className="cycle-chart" aria-label={`${label} 周期图`}>
       <header>
@@ -141,7 +144,7 @@ function CycleChart({ label, cycles, metric, now, period }: ChartProps) {
       {!active ? <p>所选日期内没有已知周期</p> : <>
         <div className="cycle-plot">
           <div className="cycle-scale" aria-hidden="true">
-            {[ceiling, ceiling / 2, 0].map((n) => <span key={n}>{valueLabel(n)}</span>)}
+            {[ceiling, ceiling / 2, 0].map((n) => <span key={n}>{axisLabel(n)}</span>)}
           </div>
           <div className="cycle-scroll" ref={scroll} onMouseLeave={() => setHovered(undefined)}
             onScroll={({ currentTarget }) => {
@@ -152,7 +155,7 @@ function CycleChart({ label, cycles, metric, now, period }: ChartProps) {
                 const current = isCurrent(row, now);
                 const text = stamp(row.start_at);
                 const description = values[index].map((n, i) =>
-                  `${metrics[metric][i]} ${n == null || quota ? valueLabel(n) : formatNumber(n)}`).join("，");
+                  `${metrics[metric][i]} ${n == null || quota ? percent(n) : formatNumber(n)}`).join("，");
                 return (
                   <button key={row.start_at} type="button"
                     className={`cycle-bar${current ? " current" : ""}${row === active ? " highlighted" : ""}`}
