@@ -253,6 +253,24 @@ describe("App theme mode", () => {
             { status: 200 }
           );
         }
+        if (url === "/admin/requests/statistics") {
+          // 同名账号按键区分，默认的第一个账号只有周额度。
+          const start = new Date(2026, 11, 25, 10).getTime() / 1000;
+          const short = {
+            minutes: 300, start_at: start, end_at: start + 18000, requests: 1, successes: 1,
+            reported: 1, usage: { total: 173048, input: 172215, output: 833, cached: 0, reasoning: 150 },
+            estimate_pp: null, estimated: 0, observed_pp: 5
+          };
+          const previous = { ...short, start_at: start - 86400, end_at: start - 68400,
+            requests: 3, successes: 2, estimate_pp: 0.0125, estimated: 1 };
+          const week = { ...short, minutes: 10080, start_at: start - 432000, end_at: start + 172800,
+            observed_pp: 0, usage: null, reported: 0 };
+          return Response.json({ as_of: start + 9000, accounts: [
+            { key: "account-b", alias: "owner@example.com", plan: "pro", cycles: [week] },
+            { key: "account-a", alias: "owner@example.com", plan: "plus", cycles: [previous, short, week] },
+            { key: "account-c", alias: "历史账号", plan: null, cycles: [] }
+          ] });
+        }
         if (url.startsWith("/admin/requests")) {
           const limit = new URL(url, "http://test").searchParams.get("limit") || "1000";
           const items = limit === "all" ? requestLogsResponse : requestLogsResponse.slice(0, Number(limit));
@@ -1462,6 +1480,76 @@ describe("App theme mode", () => {
     expect(drawer.getByText("未观察到变化")).toBeTruthy();
     expect(drawer.getByText("下降 2 个百分点")).toBeTruthy();
     expect(drawer.getByText("约 <0.001%（6 条样本）")).toBeTruthy();
+  });
+
+  it("整页切换请求统计，按账号查看各轮用量后恢复日志筛选与滚动位置", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    const logs = await screen.findByLabelText("日志账号筛选");
+    await within(logs).findByRole("option", { name: "owner@example.com" });
+    fireEvent.change(logs, { target: { value: "key:account-a" } });
+    fireEvent.change(screen.getByLabelText("日志状态筛选"), { target: { value: "success" } });
+    fireEvent.change(screen.getByPlaceholderText("搜索日志"), { target: { value: "responses" } });
+    fireEvent.scroll(screen.getByRole("table"), { target: { scrollTop: 144, scrollLeft: 90 } });
+    fireEvent.click(screen.getByRole("button", { name: "请求统计" }));
+    expect(screen.queryByRole("table")).toBeNull();
+    const account = await screen.findByLabelText("统计账号") as HTMLSelectElement;
+    expect(account.value).toBe("account-a");
+    const current = within(screen.getByLabelText("当前 5h 周期"));
+    expect(current.getByText("173,048")).toBeTruthy();
+    expect(current.getByText("—")).toBeTruthy();
+    expect(current.getByText("覆盖 0/1 次成功请求")).toBeTruthy();
+    expect(within(screen.getByLabelText("当前 Weekly 周期")).getByText("0%")).toBeTruthy();
+    const chart = within(screen.getByLabelText("5h 周期图"));
+    expect(chart.getAllByRole("button")).toHaveLength(2);
+    expect(chart.getByRole("button", { name: /当前 5h.*输入 172,215，输出 833/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "额度消耗" }));
+    fireEvent.mouseEnter(chart.getAllByRole("button")[0]);
+    expect(chart.getByText("本服务估算 0.013%（覆盖 1/2）")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "请求次数" }));
+    fireEvent.focus(chart.getByRole("button", { name: /当前 5h.*成功 1，失败 0/ }));
+    expect(chart.getByText("请求 1 次 · 成功 1 次")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("图表日期范围"), { target: { value: "1" } });
+    // 日期变化后图表重新定位到所选范围内的最后一轮，跨天的周窗口仍然可见。
+    expect(within(screen.getByLabelText("5h 周期图")).getAllByRole("button")).toHaveLength(1);
+    expect(within(screen.getByLabelText("Weekly 周期图")).getAllByRole("button")).toHaveLength(1);
+    fireEvent.change(account, { target: { value: "account-b" } });
+    expect(screen.queryByLabelText("5h 周期图")).toBeNull();
+    expect(screen.getByLabelText("Weekly 周期图")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "返回请求日志" }));
+    expect((screen.getByLabelText("日志账号筛选") as HTMLSelectElement).value).toBe("key:account-a");
+    expect((screen.getByLabelText("日志状态筛选") as HTMLSelectElement).value).toBe("success");
+    expect(screen.getByDisplayValue("responses")).toBeTruthy();
+    expect(screen.getByRole("table").scrollTop).toBe(144);
+    expect(screen.getByRole("table").scrollLeft).toBe(90);
+    expect(capturedRequests.filter((r) => r.url.startsWith("/admin/requests?"))).toHaveLength(1);
+  });
+
+  it("自定义日期只筛选相交周期，刷新保留账号，缺少边界时提示而不补零", async () => {
+    // 日志未选账号时优先展示有周期的账号。没有窗口时不能沿用上个账号的图。
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    await screen.findByRole("option", { name: "owner@example.com" });
+    fireEvent.click(screen.getByRole("button", { name: "请求统计" }));
+    const account = await screen.findByLabelText("统计账号") as HTMLSelectElement;
+    expect(account.value).toBe("account-b");
+    fireEvent.change(account, { target: { value: "account-a" } });
+    fireEvent.change(screen.getByLabelText("图表日期范围"), { target: { value: "custom" } });
+    fireEvent.change(screen.getByLabelText("开始日期"), { target: { value: "2026-12-24" } });
+    fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: "2026-12-24" } });
+    expect(within(screen.getByLabelText("5h 周期图")).getByText("请求 3 次 · 成功 2 次")).toBeTruthy();
+    expect(within(screen.getByLabelText("Weekly 周期图")).getAllByRole("button")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await screen.findByRole("button", { name: "刷新" });
+    expect(account.value).toBe("account-a");
+    fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: "2026-12-23" } });
+    expect(screen.getByRole("alert").textContent).toContain("结束日期不能早于开始日期");
+    fireEvent.change(account, { target: { value: "account-c" } });
+    expect(screen.getByText(/该账号暂无可识别的额度周期/)).toBeTruthy();
+    expect(screen.queryByLabelText("Weekly 周期图")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "请求日志" }));
+    expect(screen.getByRole("table")).toBeTruthy();
+    expect(capturedRequests.filter((r) => r.url.startsWith("/admin/requests?"))).toHaveLength(1);
   });
 
   it("组合筛选账号、状态和关键字，同步统计及滚动位置", async () => {

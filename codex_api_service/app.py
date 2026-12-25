@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ipaddress
 import json
 import os
@@ -73,6 +74,7 @@ from .openai_compat import (
 )
 from .oauth_pool import OAuthAccountPool
 from .request_log import RequestLogStore
+from .request_statistics import request_statistics
 from .request_quota import RequestQuota
 from .request_policy import resolve_request_policy
 from .usage_log import UsageLogger
@@ -609,6 +611,14 @@ def create_app(
         """返回最近 API 请求元数据。"""
         _require_local_auth(request, app_config)
         return {"items": request_log.list_recent(limit=limit)}
+
+    @app.get("/admin/requests/statistics")
+    async def admin_request_statistics(request: Request) -> dict[str, Any]:
+        """从完整请求历史读取各账号的独立周期统计，不触发上游额度刷新。"""
+        _require_local_auth(request, app_config)
+        accounts = account_pool.snapshot()["accounts"] if account_pool else []
+        # 大文件读取和聚合放在工作线程，避免长时间阻塞转发中的请求。
+        return await asyncio.to_thread(request_statistics, request_log, accounts)
 
     @app.get("/admin/dashboard")
     async def admin_dashboard(request: Request, range: str = "today", recent_days: int = 7) -> dict[str, Any]:

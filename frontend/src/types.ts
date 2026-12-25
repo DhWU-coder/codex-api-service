@@ -221,6 +221,25 @@ export type RequestQuota = {
   }[];
 };
 
+// 统计接口只返回独立周期，不在不同窗口之间合并请求或用量。
+export type RequestCycle = {
+  minutes: 300 | 10080;
+  start_at: number;
+  end_at: number;
+  requests: number;
+  successes: number;
+  usage: RequestLogItem["usage"];
+  reported: number;
+  estimate_pp: number | null;
+  estimated: number;
+  observed_pp: number | null;
+};
+
+export type RequestStatistics = {
+  as_of: number;
+  accounts: { key: string; alias: string | null; plan: string | null; cycles: RequestCycle[] }[];
+};
+
 // 请求日志列表中的单条元数据记录。
 export type RequestLogItem = {
   id: string;

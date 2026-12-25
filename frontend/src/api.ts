@@ -7,6 +7,7 @@ import type {
   CodexUsageSnapshot,
   ParsedChatStreamEvent,
   RequestLogItem,
+  RequestStatistics,
   OAuthAccountsSnapshot,
   OAuthLoginSession
 } from "./types";
@@ -286,6 +287,15 @@ export async function fetchRequestLogs(apiKey: string, limit: number | "all" = 1
   }
   const body = (await response.json()) as { items: RequestLogItem[] };
   return body.items;
+}
+
+// 统计使用完整历史，独立于日志页的筛选和加载条数。
+export async function fetchRequestStatistics(apiKey: string, signal: AbortSignal): Promise<RequestStatistics> {
+  const response = await fetch("/admin/requests/statistics", { headers: buildAuthHeaders(apiKey), signal });
+  if (!response.ok) {
+    throw new Error(`请求统计读取失败：${await responseErrorMessage(response)}`);
+  }
+  return (await response.json()) as RequestStatistics;
 }
 
 // 读取后端基于完整持久化历史计算的看板摘要，避免浏览器下载全部日志。

@@ -13,6 +13,9 @@ from uuid import uuid4
 from .request_quota import RequestQuota
 from .usage_log import extract_usage
 
+# 逐个记录历史文件的大小和最后修改时间。
+HistorySignature = tuple[tuple[int, int] | None, ...]
+
 
 @dataclass(frozen=True)
 class RequestLogEntry:
@@ -70,8 +73,8 @@ class RequestLogStore:
         self.path = path
         self.usage_path = usage_path
         self._items: deque[RequestLogEntry] = deque(maxlen=max_entries)
-        self._history_cache: list[RequestLogEntry] | None = None
-        self._history_signature: tuple[tuple[int, int] | None, ...] | None = None
+        # 统计线程与日志页共享只读历史，签名和数据始终成对发布。
+        self._history_cache: tuple[HistorySignature, list[RequestLogEntry]] | None = None
         self._load_existing_items()
 
     def record(
@@ -139,6 +142,10 @@ class RequestLogStore:
             return [item.to_dict() for item in memory_items[:safe_limit]]
         return [item.to_dict() for item in self._all_entries()[:safe_limit]]
 
+    def account_entries(self) -> list[RequestLogEntry]:
+        """按新到旧读取有账号标识的完整历史，跳过无法归属的旧版用量记录。"""
+        return [entry for entry in self._all_entries() if entry.account_key]
+
     def _load_existing_items(self) -> None:
         """从 JSONL 文件加载历史请求元数据。"""
         loaded = self._all_entries()
@@ -153,17 +160,18 @@ class RequestLogStore:
     def _all_entries(self) -> list[RequestLogEntry]:
         """读取全部持久化请求日志，并按时间倒序返回。"""
         signature = self._persisted_signature()
-        if self._history_cache is not None and signature == self._history_signature:
-            return self._history_cache
+        cached = self._history_cache
+        if cached is not None and signature == cached[0]:
+            return cached[1]
 
         loaded = self._read_persisted_entries()
         if not loaded:
             return list(self._items)
-        self._history_cache = sorted(loaded, key=lambda entry: entry.timestamp, reverse=True)
-        self._history_signature = signature
-        return self._history_cache
+        loaded.sort(key=lambda entry: entry.timestamp, reverse=True)
+        self._history_cache = signature, loaded
+        return loaded
 
-    def _persisted_signature(self) -> tuple[tuple[int, int] | None, ...]:
+    def _persisted_signature(self) -> HistorySignature:
         """用文件大小和纳秒修改时间判断历史缓存是否仍有效。"""
 
         def file_signature(path: Path | None) -> tuple[int, int] | None:

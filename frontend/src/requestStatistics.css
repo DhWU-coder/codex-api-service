@@ -1,0 +1,254 @@
+/* 同一入口在右侧切换视图，保持日志页原有工具栏的宽度。 */
+.request-view-title,
+.statistics-controls,
+.cycle-chart header,
+.cycle-legend,
+.cycle-details,
+.cycle-summary h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.request-view-title .secondary-button {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 13px;
+  color: var(--status-ok-text);
+}
+
+.statistics-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 16px 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.statistics-controls > :is(select, input) {
+  width: auto;
+  max-width: 100%;
+  font-size: 14px;
+  text-overflow: ellipsis;
+}
+
+.statistics-controls select:first-child {
+  flex: 1 1 275px;
+  min-width: 0;
+}
+
+.statistics-controls .range-segments {
+  font-size: 14px;
+}
+
+/* 两种额度窗口在宽屏并排，单独的 Weekly 自动占用整行。 */
+.cycle-summaries {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 510px), 1fr));
+  gap: 14px;
+}
+
+.cycle-summary,
+.cycle-chart {
+  padding: 15px 18px;
+  border-radius: 10px;
+  border: 1px solid var(--message-border);
+  background: var(--message-bg);
+}
+
+.cycle-summary h3,
+.cycle-chart h3 {
+  margin: 0;
+  color: var(--page-title);
+  font-size: 16px;
+}
+
+.cycle-summary h3,
+.cycle-chart header {
+  justify-content: space-between;
+}
+
+.cycle-chart h3 span {
+  margin-left: 8px;
+}
+
+.cycle-summary h3 span,
+.cycle-chart h3 span,
+.cycle-summary small,
+.cycle-legend,
+.cycle-details {
+  color: var(--page-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.cycle-summary dl {
+  display: grid;
+  grid-template-columns: 0.8fr 1.15fr 1.2fr 1fr;
+  margin: 16px 0 0;
+  gap: 10px;
+}
+
+.cycle-summary dt,
+.statistics-body p {
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 0;
+  color: var(--page-muted);
+}
+
+.cycle-summary dd {
+  font-size: clamp(17px, 1.35vw, 22px);
+  font-weight: 750;
+  margin: 3px 0;
+  overflow-wrap: anywhere;
+}
+
+.cycle-summary dl div:nth-child(3) dd {
+  color: var(--status-ok-text);
+}
+
+/* 纵轴固定，周期过多时只滚动柱子与对应的起始日期。 */
+.cycle-chart {
+  --plot-height: 132px;
+}
+
+.cycle-legend i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 6px;
+  border-radius: 2px;
+}
+
+.cycle-chart .series-0 {
+  background: var(--primary-bg);
+}
+
+.cycle-chart .series-1 {
+  background: var(--token-input);
+}
+
+.cycle-plot {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 10px;
+  margin: 18px 0 10px;
+}
+
+.cycle-scale {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+  height: var(--plot-height);
+  font-size: 11px;
+  color: var(--page-muted);
+}
+
+.cycle-scale span {
+  line-height: 0;
+}
+
+.cycle-scroll {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.cycle-bars {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(56px, 1fr);
+  width: max-content;
+  min-width: 100%;
+  background: linear-gradient(to bottom, var(--table-border) 1px, transparent 1px)
+    0 0 / 100% calc(var(--plot-height) / 2);
+}
+
+.cycle-bar {
+  display: flex;
+  flex-direction: column;
+  justify-content: end;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--page-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+
+.cycle-bar.highlighted {
+  background: var(--nav-active-bg);
+}
+
+.cycle-bar:focus-visible {
+  outline: 2px solid var(--primary-bg);
+  outline-offset: -2px;
+}
+
+.cycle-tick {
+  padding: 7px 0 3px;
+  line-height: 1.4;
+  color: var(--page-muted);
+}
+
+.cycle-bar.current .cycle-tick {
+  color: var(--status-ok-text);
+  font-weight: 800;
+}
+
+/* Tokens 和请求次数堆叠，额度两组读数从同一基线并列展示。 */
+.cycle-stack,
+.cycle-pair {
+  display: flex;
+  height: var(--plot-height);
+  width: min(65%, 78px);
+  overflow: hidden;
+  border-radius: 5px 5px 0 0;
+}
+
+.cycle-stack {
+  flex-direction: column-reverse;
+}
+
+.cycle-pair {
+  align-items: end;
+  gap: 3px;
+}
+
+.cycle-pair > * {
+  flex: 1;
+  border-radius: 4px 4px 0 0;
+}
+
+.cycle-details {
+  gap: 5px 18px;
+  border-top: 1px solid var(--panel-divider);
+  padding-top: 10px;
+  line-height: 1.45;
+}
+
+.cycle-details strong {
+  color: var(--page-title);
+}
+
+/* 小屏把数字拆成两列，控件换行，图表仍在面板内滚动。 */
+@media (max-width: 880px) {
+  .cycle-summary dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .statistics-body,
+  .cycle-summary,
+  .cycle-chart {
+    padding: 12px;
+  }
+
+  .statistics-controls .range-segments button {
+    padding: 0 8px;
+  }
+}

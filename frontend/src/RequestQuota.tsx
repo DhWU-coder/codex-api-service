@@ -2,7 +2,7 @@ import { formatLogTimestamp } from "./requestLogs";
 import type { RequestQuota } from "./types";
 
 // 极小的消耗显示范围，避免把非零估算四舍五入成零。
-function percent(value: number | null | undefined, unit = "%") {
+export function percent(value: number | null | undefined, unit = "%") {
   if (value == null) return "—";
   if (value > 0 && value < 0.001) return `<0.001${unit}`;
   return `${Number(value.toFixed(3))}${unit}`;

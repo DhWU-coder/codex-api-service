@@ -65,6 +65,7 @@ import {
 import { calculateVirtualLogWindow } from "./logVirtualization";
 import { formatLogTimestamp, logAccountId, logAccountOptions } from "./requestLogs";
 import { QuotaCells, QuotaDetails } from "./RequestQuota";
+import { RequestStatisticsPage } from "./RequestStatisticsPage";
 import { ConnectionsPage } from "./ConnectionsPage";
 import type {
   AdminConfig,
@@ -804,6 +805,8 @@ export function App() {
   );
   const [requestLogLimit, setRequestLogLimit] = useState<number | "all">(1000);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
+  const [showStatistics, setShowStatistics] = useState(false);
+  const savedLogPosition = useRef<{ top: number; left: number } | null>(null);
   const [logSearch, setLogSearch] = useState("");
   const [logAccountFilter, setLogAccountFilter] = useState("all");
   const [logStatusFilter, setLogStatusFilter] = useState("all");
@@ -1472,6 +1475,12 @@ export function App() {
     const table = logScrollRef.current;
     const header = logHeaderRef.current;
     if (!table || !header) return;
+    // 统计视图替换整个表格，返回时在测量虚拟列表之前恢复两个方向的滚动。
+    if (savedLogPosition.current) {
+      table.scrollTop = savedLogPosition.current.top;
+      table.scrollLeft = savedLogPosition.current.left;
+      savedLogPosition.current = null;
+    }
     const measure = () => {
       setLogViewportHeight(Math.max(0, table.clientHeight - header.offsetHeight));
       setLogScrollTop(table.scrollTop);
@@ -1485,7 +1494,7 @@ export function App() {
     const observer = new ResizeObserver(measure);
     observer.observe(table);
     return () => observer.disconnect();
-  }, [activeTab]);
+  }, [activeTab, showStatistics]);
 
   const virtualLogWindow = useMemo(
     () =>
@@ -1499,6 +1508,7 @@ export function App() {
 
   // 日志集合或筛选条件变化后回到顶部，避免旧滚动位置落到空白区域。
   useEffect(() => {
+    savedLogPosition.current = null;
     setLogScrollTop(0);
     setSelectedLogId(null);
     if (logScrollRef.current) {
@@ -1657,7 +1667,13 @@ export function App() {
           <button
             className={activeTab === "logs" ? "active" : ""}
             onClick={() => {
+              // 从统计页点击侧栏也视为返回，不重新加载并重置日志的滚动位置。
+              if (activeTab === "logs" && showStatistics) {
+                setShowStatistics(false);
+                return;
+              }
               setActiveTab("logs");
+              setShowStatistics(false);
               void loadLogs(requestLogLimit);
             }}
           >
@@ -1979,11 +1995,29 @@ export function App() {
           </section>
         ) : null}
 
-        {activeTab === "logs" ? (
+        {activeTab === "logs" && showStatistics ? (
+          <RequestStatisticsPage
+            apiKey={apiKey}
+            initialAccount={logAccountFilter}
+            onBack={() => setShowStatistics(false)}
+          />
+        ) : activeTab === "logs" ? (
           <section className="panel" aria-label="请求日志">
             <header className="toolbar">
               <div>
-                <h2>请求日志</h2>
+                <div className="request-view-title">
+                  <h2>请求日志</h2>
+                  <button
+                    className="secondary-button"
+                    onClick={() => {
+                      const table = logScrollRef.current;
+                      if (table) savedLogPosition.current = { top: table.scrollTop, left: table.scrollLeft };
+                      setShowStatistics(true);
+                    }}
+                  >
+                    <BarChart3 size={15} /> 请求统计
+                  </button>
+                </div>
                 <p>
                   {loadedLogSummary.requestCount} 条记录，{loadedLogSummary.successCount} 条成功，
                   {formatCompactNumber(loadedLogSummary.totalTokens)} tokens

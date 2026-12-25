@@ -635,3 +635,19 @@ async def test_ui_route_serves_html_shell(tmp_path: Path) -> None:
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert "Codex API Console" in response.text
+
+
+@pytest.mark.asyncio
+async def test_request_statistics_requires_auth_and_excludes_private_metadata(tmp_path: Path) -> None:
+    """统计响应只暴露账号和各轮摘要，旧日志不足以推断周期时留空。"""
+    config = make_admin_config(tmp_path, api_key="local")
+    store = RequestLogStore(path=tmp_path / "logs" / "requests.jsonl")
+    store.record(method="POST", path="/v1/responses", model="test", status_code=400,
+                 account_key="account-a", duration_ms=2, error="private", client_ip="127.0.0.1")
+    app = create_app(config=config, codex_client=AdminFakeCodexClient())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        url = "/admin/requests/statistics"
+        assert (await client.get(url)).status_code == 401
+        response = await client.get(url, headers={"Authorization": "Bearer local"})
+    assert response.status_code == 200
+    assert response.json()["accounts"] == [{"key": "account-a", "alias": None, "plan": None, "cycles": []}]
