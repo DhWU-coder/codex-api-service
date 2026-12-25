@@ -1522,25 +1522,37 @@ describe("App theme mode", () => {
     expect(detail.getByText("本次估算消耗 · 本周期系数")).toBeTruthy();
     expect(detail.getByText("约 0.741%（257 条样本）")).toBeTruthy();
     expect(detail.queryByText("收到响应头")).toBeNull();
+    // 没有新增行时，后台快照也能更新列表和已打开的详情。
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
+      items: [], delta: true, cursor: "updated", estimates: { [owner.id]: {
+        300: { estimate_pp: 1, unconstrained_pp: 4.74758, samples: 257, historical: true }
+      } }
+    }));
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    expect(table.getByText("1% / —")).toBeTruthy();
+    expect(detail.getByText("快照约束前 4.748%")).toBeTruthy();
+    expect(detail.queryByText("约 0.741%（257 条样本）")).toBeNull();
   });
 
-  it("统计卡和图表标明历史系数和超出整轮额度的外推", async () => {
+  it("统计卡和图表按约束后的值显示，标明历史系数和约束前的估算", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
     await screen.findByText("/v1/responses");
-    // 估算可能因历史样本不具代表性而超出整轮额度，不能默默截断。
+    // 柱高和读屏说明使用调整后的额度，保留原估算供对照。
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
       as_of: 1790000100, accounts: [{ key: "account-a", cycles: [{
         minutes: 10080, start_at: 1790000000, end_at: 1790604800, requests: 10, successes: 10,
-        reported: 10, estimated: 10, historical: 2, estimate_pp: 121.41, observed_pp: 83, usage: null
+        reported: 10, estimated: 10, historical: 2, unconstrained_pp: 97.284, estimate_pp: 79.647, observed_pp: 83, usage: null
       }] }]
     }));
     fireEvent.click(screen.getByRole("button", { name: "请求统计" }));
     for (const label of ["当前 Weekly 周期", "Weekly 周期图"]) {
       const section = within(await screen.findByLabelText(label));
-      expect(section.getByText(/121.41%/)).toBeTruthy();
-      expect(section.getByText(/2 次沿用历史系数.*偏差较大/)).toBeTruthy();
+      expect(section.getByText(/79\.647%/)).toBeTruthy();
+      expect(section.getByText(/2 次沿用历史系数.*快照约束前 97\.284%/)).toBeTruthy();
     }
+    fireEvent.click(screen.getByRole("button", { name: "额度消耗" }));
+    expect(screen.getByRole("button", { name: /本服务估算 79\.647%，账号观测降幅 83%/ })).toBeTruthy();
   });
 
   it("仅缩写 Tokens 纵轴，统计卡片和周期明细保留千分位数字", async () => {

@@ -5,14 +5,17 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from math import sumprod
+from hashlib import blake2s
+from math import fsum, inf, sumprod
 import time
 from typing import Any
 
 from .quota_calibration import (
-    RESET_DRIFT_SECONDS, ModelKey, Samples, TokenParts, completed_at, model_key, paired_drops, token_parts,
+    RESET_DRIFT_SECONDS, ModelKey, Pair, Samples, TokenParts, completed_at, fit_cycle, model_key, paired_drops, token_parts,
 )
+from .quota_constraints import Charge, constrain
 from .request_log import RequestLogEntry, RequestLogStore
+from .request_quota import QuotaWindow
 from .usage_log import extract_usage
 
 # 日志列表按请求和窗口读取重算值，原始响应头不变。
@@ -30,28 +33,31 @@ class _Cycle:
     usage: Counter[str] = field(default_factory=Counter)
     reported: int = 0
     estimate: float = 0
+    unbounded: float = 0
     estimated: int = 0
     historical: int = 0
-    records: dict[ModelKey, list[tuple[str, TokenParts, float | None]]] = field(
+    snapshots: list[tuple[float, float]] = field(default_factory=list)
+    records: dict[ModelKey, list[tuple[RequestLogEntry, TokenParts, QuotaWindow | None]]] = field(
         default_factory=lambda: defaultdict(list)
     )
     first: tuple[float, float] | None = None
     last: tuple[float, float] | None = None
 
     def observe(self, at: float, remaining: float) -> None:
+        self.snapshots.append((at, remaining))
         # 并发时完成顺序可能和响应头顺序不同，按采样时间确定首末读数。
         if self.first is None or at < self.first[0]:
             self.first = (at, remaining)
         if self.last is None or at > self.last[0]:
             self.last = (at, remaining)
 
-    def record(self, entry: RequestLogEntry, original: float | None) -> None:
+    def record(self, entry: RequestLogEntry, original: QuotaWindow | None) -> None:
         self.requests += 1
         if 200 <= entry.status_code < 400:
             self.successes += 1
             key, parts = model_key(entry), token_parts(entry)
             if key and parts:
-                self.records[key].append((entry.id, parts, original))
+                self.records[key].append((entry, parts, original))
         # 与请求日志使用相同的真实用量，缓存和推理明细不重复加到总量里。
         usage = extract_usage(entry.usage)
         if usage is not None:
@@ -59,37 +65,49 @@ class _Cycle:
             self.usage.update(usage)
 
     def calibrate(
-        self, minutes: int, drops: dict[str, dict[int, float]], history: dict[ModelKey, Samples],
+        self, minutes: int, drops: dict[str, Pair], history: dict[ModelKey, Samples],
         estimates: Estimates | None,
     ) -> None:
         """先用本轮全部有效配对校准，再回算本轮请求。历史样本只供后续周期借用。"""
+        charges: list[Charge] = []
         for key, records in self.records.items():
-            local = Samples()
-            for entry_id, parts, _ in records:
-                if (sample := drops.get(entry_id)) and minutes in sample:
-                    local.add(parts, sample, minutes)
-
-            # 先确定本轮所用系数，再把样本放入历史，防止稀疏的新样本污染借用的系数。
+            pairs = [(parts, pair) for entry, parts, _ in records
+                     if (pair := drops.get(entry.id)) and minutes in pair.drops]
+            # 在写入本轮样本前取历史系数，后续周期只能借用此前的有效样本。
+            prior = history[key]
+            old_weights, old_count = prior.rates(), prior.count
+            local = fit_cycle(pairs, minutes, prior)
             weights = local.rates()
-            historical = weights is None
-            count = local.count
-            if historical:
-                weights = history[key].rates()
-                count = history[key].count
-            for entry_id, parts, original in records:
-                estimate = original
+            historical = weights is None and old_weights is not None
+            weights = weights or old_weights
+            count = old_count if historical else local.count
+            for entry, parts, original in records:
                 if weights:
-                    estimate = sumprod(parts, weights)
-                    self.historical += int(historical)
-                    if estimates is not None:
-                        estimates.setdefault(entry_id, {})[minutes] = {
-                            "estimate_pp": estimate, "samples": count, "historical": historical,
-                        }
-                if estimate is not None:
-                    self.estimate += estimate
-                    self.estimated += 1
-                if (sample := drops.get(entry_id)) and minutes in sample:
-                    history[key].add(parts, sample, minutes)
+                    raw, samples = sumprod(parts, weights), count
+                elif original and original.estimate_pp is not None:
+                    raw, samples = original.estimate_pp, original.samples
+                else:
+                    continue
+                # 日志时间精确到毫秒，不能让同一请求的响应头约束其自身。
+                end = completed_at(entry)
+                completed = max(end if end is not None else inf, entry.quota.observed_at if entry.quota else 0)
+                charges.append(Charge(entry.id, completed, raw, samples, historical, weights is None))
+
+        # 同一窗口所有模型共享一次上限。先约束完整周期，再裁剪日志页的可见条数。
+        constrain(charges, self.snapshots)
+        self.estimated = len(charges)
+        self.historical = sum(item.historical for item in charges)
+        self.unbounded = fsum(item.raw for item in charges)
+        self.estimate = min(100.0, fsum(item.amount for item in charges))
+        if estimates is not None:
+            for item in charges:
+                if item.original and item.scale == 1:
+                    continue
+                estimates.setdefault(item.entry_id, {})[minutes] = {
+                    "estimate_pp": item.amount, "samples": item.samples, "historical": item.historical,
+                    **({"original": True} if item.original else {}),
+                    **({"unconstrained_pp": item.raw} if item.scale < 1 else {}),
+                }
 
     def summary(self, minutes: int) -> dict[str, Any]:
         drop = None
@@ -101,13 +119,43 @@ class _Cycle:
             "usage": dict(self.usage) if self.reported else None, "reported": self.reported,
             "estimate_pp": self.estimate if self.estimated else None, "estimated": self.estimated,
             **({"historical": self.historical} if self.historical else {}),
+            **({"unconstrained_pp": self.unbounded} if self.unbounded > self.estimate else {}),
             "observed_pp": drop,
         }
 
 
+def _live_window(account: dict[str, Any], seconds: int, now: float) -> dict[str, Any] | None:
+    """读取同一份有效窗口，保证游标失效条件和实际参与估算的快照一致。"""
+    if account.get("usageStale"):
+        return None
+    windows = (account.get("usage") or {}).get("rateLimit", {}).get("windows", [])
+    for window in windows:
+        reset = window.get("resetAt") or 0
+        if window.get("limitWindowSeconds") == seconds and now < reset <= now + seconds + RESET_DRIFT_SECONDS:
+            return window
+    return None
+
+
+def _observed_at(account: dict[str, Any], seconds: int) -> float:
+    """旧版快照只有账号级更新时间，新版优先使用各窗口自己的采样时间。"""
+    return account.get("windowObservedAt", {}).get(seconds, account.get("lastSuccessfulRefreshAt", 0))
+
+
+def estimate_revision(accounts: list[dict[str, Any]]) -> str:
+    """后台读数和有效期也会影响估算。用短摘要避免把快照内容放入轮询地址。"""
+    now = time.time()
+    windows = [
+        (account["key"], seconds, window["resetAt"], window.get("remainingPercent"),
+         _observed_at(account, seconds))
+        for account in accounts for seconds in (18000, 604800)
+        if (window := _live_window(account, seconds, now))
+    ]
+    return blake2s(repr(sorted(windows)).encode(), digest_size=8).hexdigest() if windows else ""
+
+
 def _cycles(
     entries: list[RequestLogEntry], account: dict[str, Any], minutes: int, now: float,
-    drops: dict[str, dict[int, float]], estimates: Estimates | None,
+    drops: dict[str, Pair], estimates: Estimates | None,
 ) -> list[dict[str, Any]]:
     """先确定真实周期，再将同一窗口的每个请求最多归入其中一轮。"""
     seconds = minutes * 60
@@ -123,11 +171,8 @@ def _cycles(
                 break
 
     # 使用账号池已读到的主额度补齐当前窗口，不额外发请求，不把后台刷新计入调用次数。
-    windows = (account.get("usage") or {}).get("rateLimit", {}).get("windows", [])
-    live = next((w for w in windows if w.get("limitWindowSeconds") == seconds), None)
-    live_reset = (live or {}).get("resetAt") or 0
-    if account.get("usageStale") or not now < live_reset <= now + seconds + RESET_DRIFT_SECONDS:
-        live_reset = 0
+    live = _live_window(account, seconds, now)
+    live_reset = live["resetAt"] if live else 0
     if live_reset:
         # 刷新读数只用于补齐边界，不能改变历史请求的重置时间频次。
         resets.setdefault(live_reset, 0)
@@ -164,7 +209,7 @@ def _cycles(
             # 跨重置点才完成的长请求，以及首个响应头有漂移的请求，都跟随自己的快照。
             cycle = by_reset[sample.reset_at]
             cycle.observe(entry.quota.observed_at, sample.remaining_percent)
-            cycle.record(entry, sample.estimate_pp)
+            cycle.record(entry, sample)
             continue
         # 无该窗口快照时只接受落在已知半开区间内的记录，空档和更早的历史不补算。
         at = entry.quota.observed_at if entry.quota else completed_at(entry)
@@ -175,10 +220,12 @@ def _cycles(
             cycles[index].record(entry, None)
 
     if live_reset and live:
-        at = account.get("lastSuccessfulRefreshAt", 0)
+        at = _observed_at(account, seconds)
         current = by_reset[live_reset]
-        if current.start <= at < current.end and live.get("remainingPercent") is not None:
-            current.observe(at, live["remainingPercent"])
+        remaining = live.get("remainingPercent")
+        if (current.start <= at < current.end and at <= now
+                and isinstance(remaining, (int, float)) and 0 <= remaining <= 100):
+            current.observe(at, remaining)
     history: dict[ModelKey, Samples] = defaultdict(Samples)
     for cycle in cycles:
         cycle.calibrate(minutes, drops, history, estimates)

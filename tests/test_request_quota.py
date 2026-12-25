@@ -404,3 +404,51 @@ async def test_delete_account_clears_both_logs_and_invalidates_cursor(service, t
     page = (await client.get("/admin/requests", params={"cursor": cursor})).json()
     assert not page["delta"] and page["items"] == page["accounts"] == []
     assert (await client.get("/admin/requests/statistics")).json()["accounts"] == []
+
+
+@pytest.mark.asyncio
+async def test_live_snapshot_updates_estimates_without_new_requests(service, tmp_path):
+    """缓存中的新额度只触发估值更新，旧读数过期后撤回约束，不重复返回历史行。"""
+    pool, runtime, _, client = service
+    now = time.time()
+    reset = int(now) + 9000
+    log = RequestLogStore(path=tmp_path / "logs" / "requests.jsonl")
+    entry = log.record(
+        method="POST", path="/v1/responses", model="test", status_code=200, duration_ms=50,
+        account_key=runtime.record.key, usage=completed()["usage"],
+        quota=RequestQuota.from_log({"observed_at": now - 1, "windows": [{
+            "kind": "primary", "minutes": 300, "reset_at": reset, "remaining_percent": 100,
+            "estimate_pp": 8, "samples": 4,
+        }]}),
+    )
+    url = "/admin/requests"
+    page = (await client.get(url)).json()
+    assert page["estimates"] == {}
+    runtime.last_successful_refresh_at = time.time()
+    runtime.usage = {"rateLimit": {"windows": [
+        {"limitWindowSeconds": 18000, "resetAt": reset, "remainingPercent": 99},
+    ]}}
+    changed = (await client.get(url, params={"cursor": page["cursor"]})).json()
+    assert changed["delta"] and not changed["items"]
+    assert changed["estimates"][entry.id]["300"]["estimate_pp"] == 2
+    stats = (await client.get(url + "/statistics")).json()["accounts"][0]["cycles"][0]
+    assert stats["estimate_pp"] == 2 and stats["unconstrained_pp"] == 8
+    repeat = (await client.get(url, params={"cursor": changed["cursor"]})).json()
+    assert "estimates" not in repeat
+    runtime.usage_refresh_failures = 10
+    stale = (await client.get(url, params={"cursor": changed["cursor"]})).json()
+    assert stale["delta"] and not stale["items"] and stale["estimates"] == {}
+
+
+@pytest.mark.asyncio
+async def test_partial_header_keeps_weekly_snapshot_time(service):
+    """只收到 5h 快照时不能刷新旧周读数的时间，否则会过早约束期间完成的调用。"""
+    pool, runtime, _, _ = service
+    pool._apply_usage(runtime, summarize_codex_usage({"rateLimits": {
+        "primary": {"windowDurationMins": 300, "usedPercent": 5, "resetsAt": 2_000_000_000},
+        "secondary": {"windowDurationMins": 10080, "usedPercent": 15, "resetsAt": 2_000_000_000},
+    }}))
+    previous = runtime.last_successful_refresh_at
+    newer = RequestQuota.from_headers(headers(9)).model_copy(update={"observed_at": previous + 10})
+    pool._apply_usage(runtime, merge_request_quota(runtime.usage, newer), header_at=newer.observed_at)
+    assert pool.usage_for_statistics()[0]["windowObservedAt"] == {18000: previous + 10, 604800: previous}

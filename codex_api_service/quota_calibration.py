@@ -13,6 +13,10 @@ from .usage_log import extract_usage
 # 允许首次倒计时的秒级漂移。过长的空档更容易混入其他客户端的用量。
 RESET_DRIFT_SECONDS = 60
 MAX_GAP_SECONDS = 3600
+# 仅当短空档的样本足够且长空档整体降幅异常时才降低后者的权重。
+SHORT_IDLE_SECONDS = 300
+MIN_ACTIVE_PAIRS = 10
+MIN_ACTIVE_DROP = 3
 # 日志只记录毫秒级的结束时刻和持续时间。
 CLOCK_SLACK = 0.003
 type TokenParts = tuple[int, int, int]
@@ -63,7 +67,15 @@ def _drops(first: RequestQuota, second: RequestQuota) -> dict[int, float]:
     return result
 
 
-def paired_drops(entries: list[RequestLogEntry]) -> dict[str, dict[int, float]]:
+@dataclass(frozen=True)
+class Pair:
+    """同一对请求共享空闲秒数，两个窗口的降幅分别定标。"""
+
+    drops: dict[int, float]
+    idle: float
+
+
+def paired_drops(entries: list[RequestLogEntry]) -> dict[str, Pair]:
     """在单账号完整的时间线上配对。先排除重叠和断链，再按模型、周期分组。"""
     # 从最早带快照的请求开始检查重叠，早于首个响应头结束的并发请求也需要排除。
     first = min((e.quota.observed_at - e.duration_ms / 1000 for e in entries
@@ -96,7 +108,7 @@ def paired_drops(entries: list[RequestLogEntry]) -> dict[str, dict[int, float]]:
             continue
         # 响应头先于生成结束，降幅属于前一次请求。其用量在加入样本前检查。
         if drops := _drops(a, b):
-            result[entry.id] = drops
+            result[entry.id] = Pair(drops, max(0.0, next_start - end))
     return result
 
 
@@ -119,7 +131,7 @@ def _solve(matrix: list[list[float]], target: list[float], indices: list[int]) -
     return weights
 
 
-def _nonnegative(gram: list[list[int]], rhs: list[float]) -> list[float] | None:
+def _nonnegative(gram: list[list[float]], rhs: list[float]) -> list[float] | None:
     """枚举三个系数的七种非空组合，取残差最小的非负解，无需额外数值库。"""
     norms = [sqrt(gram[i][i]) for i in range(3)]
     if not all(norms):
@@ -146,23 +158,23 @@ class Samples:
 
     count: int = 0
     drop: float = 0
-    totals: list[int] = field(default_factory=lambda: [0] * 3)
-    gram: list[list[int]] = field(default_factory=lambda: [[0] * 3 for _ in range(3)])
+    totals: list[float] = field(default_factory=lambda: [0.0] * 3)
+    gram: list[list[float]] = field(default_factory=lambda: [[0.0] * 3 for _ in range(3)])
     target: list[float] = field(default_factory=lambda: [0.0] * 3)
     short: list[float] = field(default_factory=lambda: [0.0] * 3)
     has_short: bool = True
 
-    def add(self, parts: TokenParts, drops: dict[int, float], minutes: int) -> None:
+    def add(self, parts: TokenParts, drops: dict[int, float], minutes: int, weight: float = 1.0) -> None:
         """累计目标窗口和短窗口的观测值，二者只共享输入输出的相对比例。"""
         self.count += 1
-        self.drop += drops[minutes]
+        self.drop += weight * drops[minutes]
         self.has_short &= 300 in drops
         for i, x in enumerate(parts):
-            self.totals[i] += x
-            self.target[i] += x * drops[minutes]
-            self.short[i] += x * drops.get(300, 0)
+            self.totals[i] += weight * x
+            self.target[i] += weight * x * drops[minutes]
+            self.short[i] += weight * x * drops.get(300, 0)
             for j, y in enumerate(parts):
-                self.gram[i][j] += x * y
+                self.gram[i][j] += weight * x * y
 
     def rates(self) -> list[float] | None:
         """分别定标，使样本预测合计等于该窗口的观测降幅。分量不可辨时按总量估算。"""
@@ -172,3 +184,23 @@ class Samples:
         weights = _nonnegative(self.gram, target) or [1.0] * 3
         scale = self.drop / sumprod(weights, self.totals)
         return [w * scale for w in weights]
+
+
+def fit_cycle(pairs: list[tuple[TokenParts, Pair]], minutes: int, history: Samples) -> Samples:
+    """用本轮短空档预测长空档的总降幅，避免单个整数跳变触发降权。"""
+    active = Samples()
+    idle = Samples()
+    for parts, pair in pairs:
+        group = active if pair.idle <= SHORT_IDLE_SECONDS else idle
+        group.add(parts, pair.drops, minutes)
+
+    rates = active.rates() if active.count >= MIN_ACTIVE_PAIRS and active.drop >= MIN_ACTIVE_DROP else None
+    expected = sumprod(idle.totals, rates) if rates else None
+    downweight = expected is not None and idle.drop > max(2 * expected, expected + 2)
+    local = Samples()
+    for parts, pair in pairs:
+        weight = sqrt(SHORT_IDLE_SECONDS / pair.idle) if downweight and pair.idle > SHORT_IDLE_SECONDS else 1.0
+        # 降权同时作用于拟合与定标，历史系数也不能重新放大已识别的异常区间。
+        local.add(parts, pair.drops, minutes, weight)
+        history.add(parts, pair.drops, minutes, weight)
+    return local

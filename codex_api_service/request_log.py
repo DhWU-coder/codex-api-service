@@ -156,7 +156,7 @@ class RequestLogStore:
 
     def page(
         self, *, limit: int | str, cursor: str | None = None,
-        account_keys: set[str] | None = None,
+        account_keys: set[str] | None = None, estimate_revision: str = "",
         estimate: Callable[[list[RequestLogEntry], int], dict] | None = None,
     ) -> dict[str, Any]:
         """仅在加载范围和历史版本均匹配时返回增量，旧客户端默认读取完整范围。"""
@@ -176,16 +176,18 @@ class RequestLogStore:
             scope += ":" + ",".join(sorted(account_keys))
         prefix = f"{history.version}:{scope}:"
         previous = cursor[len(prefix):] if cursor and cursor.startswith(prefix) else ""
-        offset = int(previous) if previous.isdecimal() and len(previous) <= 18 else -1
+        # 快照版本单独比较，后台刷新只需重发估值，避免重传全部历史行。
+        position, _, revision = previous.partition(":")
+        offset = int(position) if position.isdecimal() and len(position) <= 18 else -1
         delta = 0 <= offset <= size
         length = min(count, size - offset) if delta else count
         result = {
             "items": [entry.to_dict() for entry in entries[:length]],
-            "cursor": f"{prefix}{size}",
+            "cursor": f"{prefix}{size}" + (f":{estimate_revision}" if estimate_revision else ""),
             "delta": delta,
         }
         # 和游标共用同一历史快照。无变化时跳过重算，避免轮询反复传输估值。
-        if estimate and (not delta or length):
+        if estimate and (not delta or length or revision != estimate_revision):
             result["estimates"] = estimate(entries, count)
         return result
 

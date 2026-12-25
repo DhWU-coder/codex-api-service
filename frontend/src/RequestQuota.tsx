@@ -47,6 +47,7 @@ export function QuotaDetails({ quota, estimates }: Props) {
         if (!item && !estimate) return null;
         const label = minutes === 300 ? "5h" : "Weekly";
         const value = estimate ?? item;
+        const source = estimate?.original ? "日志原估值" : estimate?.historical ? "历史系数" : "本周期系数";
         return (
           <div className="request-detail-grid log-quota-window" key={minutes}>
             <div><span>{label} 剩余</span><strong>{percent(item?.remaining_percent)}</strong></div>
@@ -57,8 +58,9 @@ export function QuotaDetails({ quota, estimates }: Props) {
                 `下降 ${percent(item.change_pp, " 个百分点")}`}</strong>
             </div>
             <div>
-              <span>本次估算消耗{estimate ? (estimate.historical ? " · 历史系数" : " · 本周期系数") : ""}</span>
+              <span>本次估算消耗{estimate && ` · ${source}`}</span>
               <strong>{value?.estimate_pp == null ? "—" : `约 ${percent(value.estimate_pp)}（${value.samples} 条样本）`}</strong>
+              {estimate?.unconstrained_pp != null && <span>快照约束前 {percent(estimate.unconstrained_pp)}</span>}
             </div>
           </div>
         );
@@ -66,7 +68,7 @@ export function QuotaDetails({ quota, estimates }: Props) {
       <p className="log-quota-note">
         上游在生成完成前返回余量。两次快照间的变化可能包含并发请求和其他客户端的用量。
         按同账号、模型和服务档位的串行请求校准普通输入、缓存输入和输出消耗。
-        本周期样本不足时沿用历史系数，无法校准时保留日志原估值。缺少数据时显示“—”。
+        样本不足时沿用历史系数或日志原估值。快照只限制采样前已完成请求的累计估算，整轮最多 100%。
       </p>
     </section>
   );

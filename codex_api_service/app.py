@@ -74,7 +74,7 @@ from .openai_compat import (
 )
 from .oauth_pool import OAuthAccountPool
 from .request_log import RequestLogStore
-from .request_statistics import request_estimates, request_statistics
+from .request_statistics import estimate_revision, request_estimates, request_statistics
 from .request_quota import RequestQuota
 from .request_policy import resolve_request_policy
 from .usage_log import UsageLogger
@@ -593,6 +593,7 @@ def create_app(
         result = await asyncio.to_thread(
             request_log.page, limit=limit, cursor=cursor,
             account_keys={a["key"] for a in accounts} if account_pool else None,
+            estimate_revision=estimate_revision(accounts),
             estimate=lambda entries, count: request_estimates(entries, count, accounts),
         )
 

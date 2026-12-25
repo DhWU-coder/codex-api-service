@@ -34,11 +34,11 @@ function isCurrent(cycle: RequestCycle, now: number) {
   return cycle.start_at <= now && now < cycle.end_at;
 }
 
-// 保留未经截断的计算结果，超过整轮额度时明确提示外推偏差。
+// 主数字与逐条估算一致，只有被下调的周期才额外标注约束前的值。
 function estimateNote(cycle: RequestCycle) {
   const notes = [];
   if (cycle.historical) notes.push(`${cycle.historical} 次沿用历史系数`);
-  if (Number(cycle.estimate_pp?.toFixed(3)) > 100) notes.push("估算超出整轮额度，偏差较大");
+  if (cycle.unconstrained_pp != null) notes.push(`快照约束前 ${percent(cycle.unconstrained_pp)}`);
   return notes.join(" · ");
 }
 
@@ -269,8 +269,8 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
                 ))}
               </div>
               <p className="statistics-note">
-                本服务按账号、模型和服务档位，用 Tokens 估算额度消耗。新样本会更新本周期的估值，样本不足时沿用历史系数，各周期独立计数。
-                额度以各窗口总量为基准。账号降幅取首末读数之差，可能含其他客户端用量。
+                按账号、模型和服务档位用 Tokens 估算。采样前已完成请求的累计估算最多为当时已用额度加 1 个百分点，整轮最多 100%。
+                账号观测降幅仅覆盖首末快照之间，可能含其他客户端用量。
               </p>
               {period.from >= period.until ? <p role="alert">结束日期不能早于开始日期</p> : <>
                 {windows.map(({ label, cycles }) => (

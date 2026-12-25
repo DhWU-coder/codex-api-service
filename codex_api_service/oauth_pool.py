@@ -61,6 +61,8 @@ class AccountRuntime:
     last_error: str | None = None
     next_refresh_at: float = 0.0
     last_successful_refresh_at: float = 0.0
+    # 单个响应头可能只更新 5h。保留另一窗口的真实采样时刻，防止它约束后来的请求。
+    window_observed_at: dict[int, float] = field(default_factory=dict)
     # 同一轮的会话重试和并发等待者共享一次结果，计数只属于当前授权。
     usage_refresh_failures: int = 0
     # 指纹仅用于检测凭据变更，不包含明文令牌，也不出现在管理接口或日志中。
@@ -597,7 +599,7 @@ class OAuthAccountPool:
         return self._apply_usage(runtime, usage)
 
     def _apply_usage(
-        self, runtime: AccountRuntime, usage: dict[str, Any], *, from_header: bool = False,
+        self, runtime: AccountRuntime, usage: dict[str, Any], *, header_at: float | None = None,
     ) -> dict[str, Any]:
         """让响应头和后台额度查询共用限流、调度及刷新规则。"""
         # 未收到明确的限流标记时，任一调度窗口归零也要暂停，等待新快照恢复。
@@ -606,15 +608,27 @@ class OAuthAccountPool:
         if remaining <= 0:
             # 账号详情的主额度状态与本地调度一致，附加模型的独立额度保持原样。
             usage = {**usage, "rateLimit": {**usage["rateLimit"], "allowed": False, "limitReached": True}}
+        # 合并响应头和后台结果时，未被更新的窗口保留原对象和采样时间。
+        previous = {w["limitWindowSeconds"]: w for w in
+                    (runtime.usage or {}).get("rateLimit", {}).get("windows", [])}
+        now = time.time()
+        observed = {}
+        for window in usage.get("rateLimit", {}).get("windows", []):
+            seconds = window["limitWindowSeconds"]
+            if previous.get(seconds) is window:
+                observed[seconds] = runtime.window_observed_at.get(seconds, runtime.last_successful_refresh_at)
+            else:
+                observed[seconds] = header_at if header_at is not None else now
+        runtime.window_observed_at = observed
         runtime.usage = usage
-        runtime.last_successful_refresh_at = time.time()
+        runtime.last_successful_refresh_at = now
         runtime.usage_refresh_failures = 0
         runtime.status = "available" if usage.get("rateLimit", {}).get("allowed", True) else "rate_limited"
         runtime.last_error = None
         interval = 30 if remaining < 5 else 60 if remaining < 10 else 300
         # 高频请求不能把包含附加额度的定时刷新一直推迟。
         due = runtime.last_successful_refresh_at + interval
-        runtime.next_refresh_at = min(runtime.next_refresh_at, due) if from_header else due
+        runtime.next_refresh_at = min(runtime.next_refresh_at, due) if header_at is not None else due
         self._update_scheduler()
         return usage
 
@@ -665,6 +679,7 @@ class OAuthAccountPool:
             {
                 "key": runtime.record.key, "alias": runtime.record.alias, "usage": runtime.usage,
                 "lastSuccessfulRefreshAt": runtime.last_successful_refresh_at,
+                "windowObservedAt": runtime.window_observed_at,
                 "usageStale": runtime.usage_stale(now),
             }
             for runtime in self.runtimes.values()
@@ -915,7 +930,7 @@ class OAuthAccountPool:
         if runtime.status == "available" and runtime.record.enabled:
             usage = merge_request_quota(runtime.usage, observed)
             if usage is not None:
-                self._apply_usage(runtime, usage, from_header=True)
+                self._apply_usage(runtime, usage, header_at=observed.observed_at)
 
     def _remember_response(
         self, response: dict[str, Any], runtime: AccountRuntime, payload: dict[str, Any],

@@ -1485,9 +1485,9 @@ export function App() {
         }
       }
       logCursor.current = cursor;
+      // 后台快照变化时可能只返回重算值，空对象表示撤销该范围的旧估算。
+      if (estimates || !delta || items.length) setEstimates(estimates ?? {});
       if (delta && !items.length) return;
-      // 新样本可能改写本周期旧请求的估值，详情和列表始终使用同一版结果。
-      setEstimates(estimates ?? {});
       // 顶部自然跟随最新请求，向下翻阅时按筛选后的首条可见记录恢复偏移。
       const top = logScrollRef.current?.scrollTop ?? 0;
       const row = filteredLogs[Math.floor(top / LOG_ROW_HEIGHT)];
