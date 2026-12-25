@@ -145,6 +145,8 @@ async def test_log_quota_on_all_routes_and_reload(service, tmp_path, path, strea
     item = (await client.get("/admin/requests")).json()["items"][0]
     assert item["account_key"] == runtime.record.key and item["usage"]["total"] == 100
     assert item["quota"]["windows"][0]["remaining_percent"] == 90
+    event = json.loads(pool.config.usage.path.read_text())
+    assert event["account_key"] == runtime.record.key and "account_alias" not in event
     log = tmp_path / "logs" / "requests.jsonl"
     assert "private" not in log.read_text()
     assert RequestLogStore(path=log).list_recent()[0] == item
@@ -347,3 +349,58 @@ def test_break_in_calibration_never_attributes_old_samples(break_at):
             0 if index == 4 and break_at == "no_tokens" else 100,
         )
         assert result.windows[0].estimate_pp == (1 if index == 3 else None)
+
+
+@pytest.mark.asyncio
+async def test_only_authorized_accounts_visible_and_history_restored(service, tmp_path):
+    """授权失效隐藏日志并重置游标，恢复授权或仅限额时照常显示，历史不受影响。"""
+    pool, runtime, responses, client = service
+    responses.append(httpx.Response(200, json=completed()))
+    await client.post("/v1/responses", json={"input": "test"})
+    log = tmp_path / "logs" / "requests.jsonl"
+    store = RequestLogStore(path=log)
+    store.record(method="POST", path="/old", model="test", status_code=200, duration_ms=2, account_key="removed")
+    original = log.read_bytes()
+    runtime.status = "rate_limited"
+    page = (await client.get("/admin/requests?limit=1")).json()
+    assert [a["key"] for a in page["accounts"]] == [runtime.record.key]
+    assert [e["path"] for e in page["items"]] == ["/v1/responses"]
+    assert len((await client.get("/admin/requests/statistics")).json()["accounts"]) == 1
+    runtime.status = "login_required"
+    hidden = (await client.get("/admin/requests", params={"cursor": page["cursor"], "limit": 1})).json()
+    assert not hidden["delta"] and hidden["accounts"] == hidden["items"] == []
+    assert (await client.get("/admin/requests/statistics")).json()["accounts"] == []
+    runtime.status = "available"
+    restored = (await client.get("/admin/requests", params={"cursor": hidden["cursor"], "limit": 1})).json()
+    assert restored["items"] == page["items"] and log.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_delete_account_clears_both_logs_and_invalidates_cursor(service, tmp_path, monkeypatch):
+    """在途时拒绝删除，保存注册表失败则恢复日志，成功后旧用量不会重新导入。"""
+    pool, runtime, responses, client = service
+    key = runtime.record.key
+    responses.append(httpx.Response(200, json=completed()))
+    await client.post("/v1/responses", json={"input": "test"})
+    cursor = (await client.get("/admin/requests")).json()["cursor"]
+    path = f"/admin/oauth/accounts/{key}"
+    files = [tmp_path / "logs" / "requests.jsonl", pool.config.usage.path]
+    original = [file.read_bytes() for file in files]
+    assert all(original)
+    async with await pool.scheduler.acquire(bound_account_key=key):
+        assert (await client.delete(path)).status_code == 409
+    assert [file.read_bytes() for file in files] == original
+
+    def reject_write():
+        raise OSError("模拟注册表保存失败")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool.store, "_save_registry", reject_write)
+        assert (await client.delete(path)).status_code == 500
+    assert pool.store.get(key) and pool.scheduler.candidates()[0].available
+    assert [file.read_bytes() for file in files] == original
+    assert (await client.delete(path)).status_code == 200
+    assert all(file.read_bytes() == b"" for file in files)
+    page = (await client.get("/admin/requests", params={"cursor": cursor})).json()
+    assert not page["delta"] and page["items"] == page["accounts"] == []
+    assert (await client.get("/admin/requests/statistics")).json()["accounts"] == []

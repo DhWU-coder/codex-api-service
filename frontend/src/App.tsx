@@ -64,7 +64,8 @@ import {
 } from "./modelRequestConfig";
 import { calculateVirtualLogWindow, LOG_ROW_HEIGHT } from "./logVirtualization";
 import { useVisibleRefresh } from "./useVisibleRefresh";
-import { formatLogTimestamp, logAccountId, logAccountOptions } from "./requestLogs";
+import { AccountSelect } from "./AccountSelect";
+import { formatLogTimestamp } from "./requestLogs";
 import { QuotaCells, QuotaDetails } from "./RequestQuota";
 import { RequestStatisticsPage } from "./RequestStatisticsPage";
 import { ConnectionsPage } from "./ConnectionsPage";
@@ -82,6 +83,7 @@ import type {
   OAuthLoginSession,
   ModelRequestConfigRow,
   QuotaEstimates,
+  LogAccount,
   RequestLogItem
 } from "./types";
 
@@ -816,7 +818,7 @@ export function App() {
   // 详情保留打开时的记录，即使后续新增请求将它挤出最近记录范围也不会关闭。
   const [selectedLog, setSelectedLog] = useState<RequestLogItem | null>(null);
   const selectedLogId = selectedLog?.id;
-  const selectedAccountLabel = useRef("");
+  const [logAccounts, setLogAccounts] = useState<LogAccount[]>([]);
   const [logScrollTop, setLogScrollTop] = useState(0);
   const [logViewportHeight, setLogViewportHeight] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -938,6 +940,7 @@ export function App() {
   }, [apiKey, requestLogLimit]);
   useEffect(() => {
     setLogs([]);
+    setLogAccounts([]);
     setEstimates({});
     setSelectedLog(null);
     setLogAccountFilter("all");
@@ -1439,14 +1442,11 @@ export function App() {
     }
   }, [apiKey, loadHealth]);
 
-  // 下拉选项来自当前加载范围，关键字和状态筛选不会移除其他账号。
-  const logAccounts = useMemo(() => logAccountOptions(logs), [logs]);
-
   // 日志过滤只匹配元数据字段，仍然不读取或展示 prompt。
   const filteredLogs = useMemo(() => {
     const query = logSearch.trim().toLowerCase();
     return logs.filter((item) => {
-      if (logAccountFilter !== "all" && logAccountId(item) !== logAccountFilter) return false;
+      if (logAccountFilter !== "all" && item.account_key !== logAccountFilter) return false;
       const statusMatches =
         logStatusFilter === "all" ||
         (logStatusFilter === "success" && item.status_code < 400) ||
@@ -1475,8 +1475,15 @@ export function App() {
   const logAnchor = useRef<{ id: string; offset: number } | null>(null);
   const logRefresh = useVisibleRefresh(
     activeTab === "logs" && !showStatistics, 10_000, loadLogs,
-    ({ items, cursor, delta, estimates }) => {
-      const firstPage = !logCursor.current;
+    ({ items, cursor, delta, estimates, accounts }) => {
+      // 账号列表独立于日志加载条数，空增量也可能带来登录状态变化。
+      if (accounts) {
+        setLogAccounts(accounts);
+        if (!accounts.some((a) => a.key === logAccountFilter)) setLogAccountFilter("all");
+        if (selectedLog?.account_key && !accounts.some((a) => a.key === selectedLog.account_key)) {
+          setSelectedLog(null);
+        }
+      }
       logCursor.current = cursor;
       if (delta && !items.length) return;
       // 新样本可能改写本周期旧请求的估值，详情和列表始终使用同一版结果。
@@ -1485,9 +1492,6 @@ export function App() {
       const top = logScrollRef.current?.scrollTop ?? 0;
       const row = filteredLogs[Math.floor(top / LOG_ROW_HEIGHT)];
       logAnchor.current = top && row ? { id: row.id, offset: top % LOG_ROW_HEIGHT } : null;
-      if (firstPage && logAccountFilter !== "all" && !items.some((item) => logAccountId(item) === logAccountFilter)) {
-        setLogAccountFilter("all");
-      }
       setLogs((previous) => {
         if (!delta) return items;
         const merged = items.concat(previous);
@@ -2060,20 +2064,8 @@ export function App() {
                 onChange={(event) => setLogSearch(event.target.value)}
                 placeholder="搜索日志"
               />
-              <select
-                aria-label="日志账号筛选"
-                value={logAccountFilter}
-                onChange={(event) => {
-                  selectedAccountLabel.current = event.target.selectedOptions[0].text;
-                  setLogAccountFilter(event.target.value);
-                }}
-              >
-                <option value="all">全部账号</option>
-                {logAccountFilter !== "all" && !logAccounts.some(({ id }) => id === logAccountFilter) && (
-                  <option value={logAccountFilter}>{selectedAccountLabel.current}（暂无记录）</option>
-                )}
-                {logAccounts.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
-              </select>
+              <AccountSelect label="日志账号筛选" includeAll accounts={logAccounts}
+                value={logAccountFilter} onChange={setLogAccountFilter} />
               <select aria-label="日志状态筛选" value={logStatusFilter} onChange={(event) => setLogStatusFilter(event.target.value)}>
                 <option value="all">全部状态</option>
                 <option value="success">仅成功</option>
@@ -2577,7 +2569,20 @@ export function App() {
                         disabled={protectedSingleAccount}
                         title={protectedSingleAccount ? "请先选择其他单账户" : undefined}
                         onClick={async () => {
-                          if (window.confirm(`确认删除 ${account.alias}？`)) setOauthAccounts(await deleteOAuthAccount(apiKey, account.key));
+                          if (!window.confirm(`确认删除 ${account.alias}（…${account.key.slice(-6)}）并清空该账号的请求和用量日志？此操作无法撤销。`)) return;
+                          try {
+                            setError("");
+                            setOauthAccounts(await deleteOAuthAccount(apiKey, account.key));
+                            // 返回日志页时重新加载，防止短暂显示已删除的历史。
+                            logCursor.current = undefined;
+                            setLogs([]);
+                            setEstimates({});
+                            setSelectedLog(null);
+                            setLogAccounts((items) => items.filter((a) => a.key !== account.key));
+                            if (logAccountFilter === account.key) setLogAccountFilter("all");
+                          } catch (caught) {
+                            setError(caught instanceof Error ? caught.message : "删除账号失败");
+                          }
                         }}
                       >删除</button>
                       </div>

@@ -1,0 +1,112 @@
+/* 菜单跟随当前主题，长邮箱优先截断，套餐和尾号始终完整。 */
+.account-select {
+  position: relative;
+  min-width: 0;
+  font-size: 14px;
+}
+
+.account-select-trigger,
+.account-select-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--input-text);
+  text-align: left;
+}
+
+.account-select-trigger {
+  min-height: 40px;
+  height: 100%;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  font: inherit;
+}
+
+.account-select-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  border-color: var(--primary-bg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-bg) 14%, transparent);
+}
+
+.account-select-trigger svg,
+.account-select-option svg {
+  flex: none;
+  color: var(--page-muted);
+}
+
+.account-select-trigger[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.account-select-name {
+  min-width: 0;
+  margin-right: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-select-plan {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--status-ok-bg);
+  color: var(--status-ok-text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.account-select-plan[data-plan="pro"] {
+  background: color-mix(in srgb, #9970ff 16%, transparent);
+  color: color-mix(in srgb, #9970ff 62%, var(--input-text));
+}
+
+.account-select-suffix {
+  color: var(--page-muted);
+  font: 12px ui-monospace, monospace;
+}
+
+.account-select-list {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 6px);
+  width: 100%;
+  max-height: min(320px, 44vh);
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--input-border);
+  border-radius: 12px;
+  background: var(--message-bg);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 24%);
+}
+
+/* 宽屏的日志筛选栏较窄，让菜单利用相邻控件下方的空间显示完整邮箱。 */
+@media (min-width: 1101px) {
+  .log-controls .account-select-list {
+    min-width: 420px;
+  }
+}
+
+.account-select-option {
+  min-height: 42px;
+  padding-inline: 8px;
+}
+
+.account-select-option[aria-selected="true"] {
+  color: var(--status-ok-text);
+  font-weight: 600;
+}
+
+.account-select-option[data-active="true"] {
+  background: var(--nav-active-bg);
+}
+
+.account-select-option svg {
+  color: var(--status-ok-text);
+}
+
+.account-select-option[aria-selected="false"] svg {
+  visibility: hidden;
+}

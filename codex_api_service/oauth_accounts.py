@@ -11,6 +11,7 @@ import math
 import os
 import shutil
 import time
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,8 @@ class OAuthAccountStore:
         self._registry_lock = asyncio.Lock()
         self._account_locks: dict[str, asyncio.Lock] = {}
         self._records: dict[str, OAuthAccountRecord] = {}
+        # 只保留已删除账号的不可逆标识，防止全局 CLI 的定时同步将其加回。
+        self._skip_auto_import: set[str] = set()
         self._authorizations: dict[str, AccountAuthorizations] = {}
         self.dispatch_mode = "multi"
         self.single_account_key: str | None = None
@@ -141,9 +144,13 @@ class OAuthAccountStore:
             },
             "expires": credentials.expires,
         }
-        return await self._import(credentials, payload=payload, source=source, updated_at=time.time())
+        record = await self._import(credentials, payload=payload, source=source, updated_at=time.time())
+        assert record is not None  # 手动添加不受自动同步限制。
+        return record
 
-    async def import_auth_file(self, path: Path | str, *, source: str) -> OAuthAccountRecord:
+    async def import_auth_file(
+        self, path: Path | str, *, source: str, automatic: bool = False,
+    ) -> OAuthAccountRecord | None:
         """按真实账号归档 Codex 原生 auth.json，并保留顶层元数据。"""
         source_path = Path(path)
         try:
@@ -155,7 +162,9 @@ class OAuthAccountStore:
         credentials = _credentials_from_auth_payload(payload)
         if credentials is None:
             raise ValueError("OAuth auth file is invalid")
-        return await self._import(credentials, payload=payload, source=source, updated_at=source_path.stat().st_mtime)
+        return await self._import(
+            credentials, payload=payload, source=source, updated_at=source_path.stat().st_mtime, automatic=automatic,
+        )
 
     async def _import(
         self,
@@ -164,7 +173,8 @@ class OAuthAccountStore:
         payload: dict[str, Any],
         source: str,
         updated_at: float,
-    ) -> OAuthAccountRecord:
+        automatic: bool = False,
+    ) -> OAuthAccountRecord | None:
         """在识别账号后保存指定认证内容和注册信息。"""
         account_id = (credentials.account_id or "").strip()
         if not account_id:
@@ -172,6 +182,9 @@ class OAuthAccountStore:
         key = hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:16]
         lock = self._account_locks.setdefault(key, asyncio.Lock())
         async with lock:
+            # 在账号锁内判断，删除期间已排队的自动同步也不能恢复账号。
+            if automatic and key in self._skip_auto_import:
+                return None
             account_dir = self.accounts_dir / key
             account_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(account_dir, 0o700)
@@ -196,6 +209,7 @@ class OAuthAccountStore:
                     weight_multiplier=existing.weight_multiplier if existing else 1.0,
                 )
                 self._records[key] = record
+                self._skip_auto_import.discard(key)
                 self._save_registry()
             return record
 
@@ -275,7 +289,9 @@ class OAuthAccountStore:
             }
             self._save_registry()
 
-    async def delete(self, key: str) -> None:
+    async def delete(
+        self, key: str, *, cleanup: AbstractAsyncContextManager | None = None,
+    ) -> None:
         """删除账号注册信息及其项目内凭据。"""
         lock = self._account_locks.setdefault(key, asyncio.Lock())
         async with lock:
@@ -284,9 +300,17 @@ class OAuthAccountStore:
                     raise KeyError(key)
                 if self.dispatch_mode == "single" and key == self.single_account_key:
                     raise ValueError("select another single account before deleting this account")
-                self._records.pop(key)
-                self._authorizations.pop(key, None)
-                self._save_registry()
+                # 通过保护检查后才清理日志，注册表未落盘时同步恢复账号与日志。
+                async with cleanup if cleanup is not None else nullcontext():
+                    record = self._records.pop(key)
+                    self._skip_auto_import.add(key)
+                    try:
+                        self._save_registry()
+                    except Exception:
+                        self._records[key] = record
+                        self._skip_auto_import.discard(key)
+                        raise
+                    self._authorizations.pop(key, None)
             shutil.rmtree(self.accounts_dir / key, ignore_errors=True)
 
     def _prepare_directories(self) -> None:
@@ -305,6 +329,9 @@ class OAuthAccountStore:
         entries = raw.get("accounts") if isinstance(raw, dict) else None
         if not isinstance(entries, list):
             return
+        skipped = raw.get("skip_auto_import", [])
+        if isinstance(skipped, list):
+            self._skip_auto_import = {key for key in skipped if isinstance(key, str)}
         mode = raw.get("dispatch_mode")
         if mode in {"single", "multi"}:
             self.dispatch_mode = mode
@@ -350,6 +377,7 @@ class OAuthAccountStore:
                 "dispatch_mode": self.dispatch_mode,
                 "single_account_key": self.single_account_key,
                 "accounts": [asdict(item) for item in self.list()],
+                "skip_auto_import": sorted(self._skip_auto_import),
             },
             mode=0o600,
         )

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import UsageConfig
+from .log_cleanup import LOG_WRITE_LOCK
 
 # codex-usage 规范要求的固定 schema 版本。
 SCHEMA_VERSION = "codex-usage.project-log.v1"
@@ -82,6 +83,7 @@ class UsageLogger:
         model: str,
         usage: dict[str, Any] | None,
         request_id: str | None = None,
+        account_key: str | None = None,
         cwd: Path | None = None,
     ) -> bool:
         """在 usage 有真实 token 数时追加一行 JSONL。"""
@@ -110,9 +112,11 @@ class UsageLogger:
         if request_id:
             event["request_id"] = request_id
 
-        # append 模式天然适合并发追加场景，避免读出整个日志再重写。
+        # 仅保存稳定标识，删除时不必依赖可能缺失或重复的请求 ID。
+        if account_key:
+            event["account_key"] = account_key
         self.usage_config.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.usage_config.path.open("a", encoding="utf-8") as file:
+        with LOG_WRITE_LOCK, self.usage_config.path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
         return True
 

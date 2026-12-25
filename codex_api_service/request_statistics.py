@@ -185,9 +185,14 @@ def _cycles(
     return [cycle.summary(minutes) for cycle in cycles]
 
 
-def request_statistics(store: RequestLogStore, accounts: list[dict[str, Any]]) -> dict[str, Any]:
+def request_statistics(store: RequestLogStore, accounts: list[dict[str, Any]] | None) -> dict[str, Any]:
     """一次返回各账号的轻量周期摘要，账号重命名、同名或切换授权不影响归属。"""
-    return _summarize(store.account_entries(), accounts)
+    records = store.account_entries()
+    # 空账号池不能从旧日志恢复账号。仅未启用账号池的单客户端允许独立统计。
+    if accounts is not None:
+        keys = {account["key"] for account in accounts}
+        records = [row for row in records if row.account_key in keys]
+    return _summarize(records, accounts or [])
 
 
 def request_estimates(entries: list[RequestLogEntry], count: int, accounts: list[dict[str, Any]]) -> Estimates:

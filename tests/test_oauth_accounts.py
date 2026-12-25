@@ -263,3 +263,23 @@ async def test_generated_alias_backfill_keeps_weight_multiplier(tmp_path: Path) 
     restored = OAuthAccountStore(tmp_path).get(record.key)
     assert restored.alias == "owner@example.com"
     assert restored.weight_multiplier == 1.25
+
+
+@pytest.mark.asyncio
+async def test_deleted_cli_account_requires_manual_import(tmp_path: Path) -> None:
+    """全局授权文件仍在时，定时同步及重启都跳过，手动同步后恢复自动更新。"""
+    from codex_api_service.oauth_sync import OAuthSyncService
+
+    root = tmp_path / "store"
+    store = OAuthAccountStore(root)
+    original = await store.import_credentials(credentials("account", "access"), source="codex-cli")
+    source = tmp_path / "auth.json"
+    source.write_bytes(store.auth_path(original.key).read_bytes())
+    await store.delete(original.key)
+    store = OAuthAccountStore(root)
+    sync = OAuthSyncService(store=store, import_path=source)
+    assert await sync.sync_once(force=True) is None
+    assert not store.list() and not store.auth_path(original.key).exists()
+    restored = await sync.sync_once(force=True, manual=True)
+    assert restored and restored.key == original.key
+    assert await OAuthSyncService(store=OAuthAccountStore(root), import_path=source).sync_once() == restored

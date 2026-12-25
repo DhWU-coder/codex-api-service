@@ -19,6 +19,7 @@ from .codex_usage import (
     CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot, merge_request_quota, usage_failure_reason,
 )
 from .config import AppConfig
+from .log_cleanup import purge_account_logs
 from .model_catalog import ModelCatalogEntry, ModelCatalogSnapshot
 from .oauth_accounts import OAuthAccountRecord, OAuthAccountStore
 from .oauth_credentials import AccountPoolAuth
@@ -93,6 +94,7 @@ class OAuthAccountPool:
         )
         self.bindings = ResponseBindingStore(root / "state.sqlite3")
         self.runtimes: dict[str, AccountRuntime] = {}
+        self._deleting: set[str] = set()
         self._initialize_lock = asyncio.Lock()
         self._initialized = False
         self._background_task: asyncio.Task[None] | None = None
@@ -159,7 +161,7 @@ class OAuthAccountPool:
     async def _refresh_models(self, key: str) -> None:
         """按当前授权读取，只有授权刷新明确失效时才切换来源。"""
         runtime = self.runtimes.get(key)
-        if runtime is None:
+        if runtime is None or key in self._deleting:
             return
         for _attempt in range(5):
             if not self._check_account_credentials(runtime):
@@ -480,7 +482,7 @@ class OAuthAccountPool:
 
     async def sync_global(self) -> OAuthAccountRecord | None:
         """强制同步全局 Codex 登录并刷新运行账号集合。"""
-        record = await self.sync.sync_once(force=True)
+        record = await self.sync.sync_once(force=True, manual=True)
         self._rebuild_runtimes()
         if record is not None:
             await self.refresh_account(record.key)
@@ -501,7 +503,7 @@ class OAuthAccountPool:
     async def _refresh_account_bounded(self, key: str) -> dict[str, Any] | None:
         """给完整刷新设置时限，失败后淘汰会话并保留最后成功数据。"""
         runtime = self.runtimes.get(key)
-        if runtime is None:
+        if runtime is None or key in self._deleting:
             return None
         generation = runtime.auth_generation
         before = runtime.usage
@@ -628,17 +630,33 @@ class OAuthAccountPool:
             raise KeyError(key)
         if self.store.dispatch_mode == "single" and key == self.store.single_account_key:
             raise ValueError("select another single account before deleting this account")
+        if key in self._deleting or self.scheduler.active_snapshot()[1].get(key):
+            raise ValueError("该账号正在处理请求或删除中，请稍后重试")
+        # 扫描日志期间禁止新请求选中该账号，其他账号仍可正常转发。
+        self._deleting.add(key)
+        self._update_scheduler()
+        try:
+            await self._remove_account(key)
+        finally:
+            self._deleting.discard(key)
+            self._rebuild_runtimes()
+
+    async def _remove_account(self, key: str) -> None:
+        """停止后台查询，再一起清理账号、请求和用量。"""
         # 等待查询结束后再移除目录，迟到的结果不会写入重新添加的同名账号。
-        task = self._model_tasks.pop(key, None)
-        if task and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        for tasks in (self._model_tasks, self._refresh_tasks):
+            task = tasks.pop(key, None)
+            if task and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         # app-server 仍以账号目录作为 CODEX_HOME，必须先停进程再删除凭据目录。
         session = self._usage_sessions.pop(key, None)
         if session is not None:
             await self._close_usage_session(session)
-        await self.store.delete(key)
-        self._rebuild_runtimes()
+        cleanup = purge_account_logs(
+            self.config.project_root / "logs" / "requests.jsonl", self.config.usage.path, {key},
+        )
+        await self.store.delete(key, cleanup=cleanup)
 
     def usage_for_statistics(self) -> list[dict[str, Any]]:
         """日志轮询仅读取内存中的额度与归属，不检查凭据或更新调度状态。"""
@@ -650,6 +668,8 @@ class OAuthAccountPool:
                 "usageStale": runtime.usage_stale(now),
             }
             for runtime in self.runtimes.values()
+            # 额度已用完或手动停用不影响查阅历史，只有授权失效才隐藏。
+            if runtime.credentials_fingerprint and runtime.status not in {"login_required", "auth_error"}
         ]
 
     def snapshot(self) -> dict[str, Any]:
@@ -845,7 +865,7 @@ class OAuthAccountPool:
                     key=runtime.record.key,
                     plan_type=str((runtime.usage or {}).get("planType") or "unknown"),
                     windows=self._dispatch_windows(runtime.usage),
-                    enabled=runtime.record.enabled,
+                    enabled=runtime.record.enabled and runtime.record.key not in self._deleting,
                     status=runtime.status,
                     max_concurrency=runtime.record.max_concurrency,
                     weight_multiplier=runtime.record.weight_multiplier,

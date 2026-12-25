@@ -59,7 +59,7 @@ def test_separate_components_normalize_to_each_window(tmp_path):
     append(path, rows)
     before = path.read_bytes()
     store = RequestLogStore(path=path)
-    short, week = request_statistics(store, [])["accounts"][0]["cycles"]
+    short, week = request_statistics(store, None)["accounts"][0]["cycles"]
     estimates = request_estimates(store.account_entries(), 5, [])
     for minutes, factor, cycle in [(300, 1, short), (10080, 1 / 7, week)]:
         values = [estimates[row.id][minutes] for row in rows]
@@ -90,7 +90,7 @@ def test_history_uses_earlier_same_account_model_tier_and_window_only(tmp_path):
     assert estimates[rows[-1].id][10080] == {"samples": 3, "estimate_pp": 1, "historical": False}
     path = tmp_path / "history"
     append(path, rows)
-    account = next(a for a in request_statistics(RequestLogStore(path=path), [])["accounts"] if a["key"] == "a")
+    account = next(a for a in request_statistics(RequestLogStore(path=path), None)["accounts"] if a["key"] == "a")
     short, first, second, third, fourth = account["cycles"]
     assert short["estimated"] == 0 and first["estimate_pp"] is None
     assert second["estimate_pp"] == pytest.approx(4 / 3)

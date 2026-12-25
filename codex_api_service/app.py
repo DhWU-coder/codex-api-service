@@ -226,17 +226,9 @@ def create_app(
                 request_metadata=request_metadata,
                 client=client,
             )
-        usage_logger.log(model=model, usage=codex_response.get("usage"), request_id=_request_id(codex_response))
-        request_log.record(
-            method="POST",
-            path="/v1/chat/completions",
-            model=model,
-            status_code=200,
-            duration_ms=_duration_ms(started),
-            usage=codex_response.get("usage"),
-            request_id=_request_id(codex_response),
-            **request_metadata,
-            **_request_account_log_fields(client),
+        _record_success(
+            client, request_log, usage_logger, codex_response, request_metadata,
+            started=started, path="/v1/chat/completions", model=model,
         )
         return JSONResponse(build_chat_completion(codex_response, model=model))
 
@@ -272,17 +264,9 @@ def create_app(
                 request_metadata=request_metadata,
                 client=client,
             )
-        usage_logger.log(model=model, usage=codex_response.get("usage"), request_id=_request_id(codex_response))
-        request_log.record(
-            method="POST",
-            path="/v1/responses",
-            model=model,
-            status_code=200,
-            duration_ms=_duration_ms(started),
-            usage=codex_response.get("usage"),
-            request_id=_request_id(codex_response),
-            **request_metadata,
-            **_request_account_log_fields(client),
+        _record_success(
+            client, request_log, usage_logger, codex_response, request_metadata,
+            started=started, path="/v1/responses", model=model,
         )
         return JSONResponse(build_response_object(codex_response, model=model))
 
@@ -330,17 +314,9 @@ def create_app(
                 request_metadata=request_metadata,
                 client=client,
             )
-        usage_logger.log(model=codex_model, usage=codex_response.get("usage"), request_id=_request_id(codex_response))
-        request_log.record(
-            method="POST",
-            path=path,
-            model=requested_model,
-            status_code=200,
-            duration_ms=_duration_ms(started),
-            usage=codex_response.get("usage"),
-            request_id=_request_id(codex_response),
-            **request_metadata,
-            **_request_account_log_fields(client),
+        _record_success(
+            client, request_log, usage_logger, codex_response, request_metadata,
+            started=started, path=path, model=requested_model, usage_model=codex_model,
         )
         return JSONResponse(build_anthropic_message(codex_response, model=requested_model))
 
@@ -571,12 +547,14 @@ def create_app(
 
     @app.delete("/admin/oauth/accounts/{account_key}")
     async def admin_oauth_account_delete(account_key: str, request: Request) -> dict[str, Any]:
-        """删除项目账号及其本地认证文件。"""
+        """删除项目账号、本地认证文件和可明确归属的请求与用量日志。"""
         _require_local_auth(request, app_config)
         if account_pool is None:
             raise HTTPException(status_code=409, detail="Multi OAuth account pool is unavailable")
         try:
             await account_pool.delete_account(account_key)
+        except OSError as error:
+            raise HTTPException(status_code=500, detail="账号或日志清理失败，请检查文件权限和剩余空间") from error
         except KeyError as error:
             raise HTTPException(status_code=404, detail="OAuth account not found") from error
         except ValueError as error:
@@ -612,16 +590,25 @@ def create_app(
         _require_local_auth(request, app_config)
         # 与统计页使用相同的账号快照，保留原始窗口和旧版估值供客户端对照。
         accounts = account_pool.usage_for_statistics() if account_pool else []
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             request_log.page, limit=limit, cursor=cursor,
+            account_keys={a["key"] for a in accounts} if account_pool else None,
             estimate=lambda entries, count: request_estimates(entries, count, accounts),
         )
+
+        # 即使没有新增日志，菜单也能及时反映账号重命名、登录或失效。
+        if account_pool:
+            result["accounts"] = [
+                {"key": a["key"], "alias": a["alias"], "plan": (a.get("usage") or {}).get("planType")}
+                for a in accounts
+            ]
+        return result
 
     @app.get("/admin/requests/statistics")
     async def admin_request_statistics(request: Request) -> dict[str, Any]:
         """从完整请求历史读取各账号的独立周期统计，不触发上游额度刷新。"""
         _require_local_auth(request, app_config)
-        accounts = account_pool.usage_for_statistics() if account_pool else []
+        accounts = account_pool.usage_for_statistics() if account_pool else None
         # 大文件读取和聚合放在工作线程，避免长时间阻塞转发中的请求。
         return await asyncio.to_thread(request_statistics, request_log, accounts)
 
@@ -944,21 +931,9 @@ async def _stream_chat_completion(
         yield "data: [DONE]\n\n"
         return
     if completed_response is not None:
-        usage_logger.log(
-            model=model,
-            usage=completed_response.get("usage"),
-            request_id=_request_id(completed_response),
-        )
-        request_log.record(
-            method="POST",
-            path="/v1/chat/completions",
-            model=model,
-            status_code=200,
-            duration_ms=_duration_ms(started),
-            usage=completed_response.get("usage"),
-            request_id=_request_id(completed_response),
-            **request_metadata,
-            **_request_account_log_fields(client),
+        _record_success(
+            client, request_log, usage_logger, completed_response, request_metadata,
+            started=started, path="/v1/chat/completions", model=model,
         )
     yield "data: [DONE]\n\n"
 
@@ -1014,21 +989,9 @@ async def _stream_response(
         yield "data: [DONE]\n\n"
         return
     if completed_response is not None:
-        usage_logger.log(
-            model=model,
-            usage=completed_response.get("usage"),
-            request_id=_request_id(completed_response),
-        )
-        request_log.record(
-            method="POST",
-            path="/v1/responses",
-            model=model,
-            status_code=200,
-            duration_ms=_duration_ms(started),
-            usage=completed_response.get("usage"),
-            request_id=_request_id(completed_response),
-            **request_metadata,
-            **_request_account_log_fields(client),
+        _record_success(
+            client, request_log, usage_logger, completed_response, request_metadata,
+            started=started, path="/v1/responses", model=model,
         )
     yield "data: [DONE]\n\n"
 
@@ -1109,21 +1072,9 @@ async def _stream_anthropic_message(
         yield anthropic_content_block_start_sse(index=content_index)
         yield anthropic_content_block_stop_sse(index=content_index)
     if completed_response is not None:
-        usage_logger.log(
-            model=model,
-            usage=completed_response.get("usage"),
-            request_id=_request_id(completed_response),
-        )
-        request_log.record(
-            method="POST",
-            path=path,
-            model=model,
-            status_code=200,
-            duration_ms=_duration_ms(started),
-            usage=completed_response.get("usage"),
-            request_id=_request_id(completed_response),
-            **request_metadata,
-            **_request_account_log_fields(client),
+        _record_success(
+            client, request_log, usage_logger, completed_response, request_metadata,
+            started=started, path=path, model=model,
         )
         yield anthropic_message_delta_sse(
             usage=completed_response.get("usage"),
@@ -1132,6 +1083,25 @@ async def _stream_anthropic_message(
     else:
         yield anthropic_message_delta_sse()
     yield anthropic_message_stop_sse()
+
+
+def _record_success(
+    client: Any, request_log: RequestLogStore, usage_logger: UsageLogger,
+    response: dict[str, Any], request_metadata: dict[str, Any], *,
+    started: float, path: str, model: str, usage_model: str | None = None,
+) -> None:
+    """所有入口共用同一次账号快照，用量日志只附带账号键，保留上游实际模型名。"""
+    account_fields = _request_account_log_fields(client)
+    key = account_fields.get("account_key")
+    usage, request_id = response.get("usage"), _request_id(response)
+    usage_logger.log(
+        model=usage_model or model, usage=usage, request_id=request_id,
+        account_key=key if isinstance(key, str) else None,
+    )
+    request_log.record(
+        method="POST", path=path, model=model, status_code=200, duration_ms=_duration_ms(started),
+        usage=usage, request_id=request_id, **request_metadata, **account_fields,
+    )
 
 
 def _request_id(response: dict[str, Any]) -> str | None:

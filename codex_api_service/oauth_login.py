@@ -156,6 +156,7 @@ class OAuthLoginManager:
             if credentials is None:
                 raise RuntimeError("登录完成但未找到有效 OAuth 凭据")
             record = await self.store.import_auth_file(pending_home / "auth.json", source="web-oauth")
+            assert record is not None  # 用户主动登录可重新添加已删除的账号。
             session.account_key = record.key
             session.status = "success"
             session.message = "OAuth 账号添加成功"

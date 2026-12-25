@@ -243,9 +243,12 @@ export type RequestCycle = {
   observed_pp: number | null;
 };
 
+export type LogAccount = { key: string; alias: string | null; plan: string | null };
+
+// 统计和日志筛选共用相同的可见账号信息，统计再附上周期。
 export type RequestStatistics = {
   as_of: number;
-  accounts: { key: string; alias: string | null; plan: string | null; cycles: RequestCycle[] }[];
+  accounts: (LogAccount & { cycles: RequestCycle[] })[];
 };
 
 // 请求日志列表中的单条元数据记录。

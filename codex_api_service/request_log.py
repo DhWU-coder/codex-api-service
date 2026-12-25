@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
+from .log_cleanup import LOG_WRITE_LOCK
 from .request_quota import RequestQuota
 from .usage_log import extract_usage
 
@@ -155,30 +156,37 @@ class RequestLogStore:
 
     def page(
         self, *, limit: int | str, cursor: str | None = None,
+        account_keys: set[str] | None = None,
         estimate: Callable[[list[RequestLogEntry], int], dict] | None = None,
     ) -> dict[str, Any]:
         """仅在加载范围和历史版本均匹配时返回增量，旧客户端默认读取完整范围。"""
         history = self._history()
-        size = len(history.entries)
+        entries = history.entries
+        # 授权范围变化时旧游标必须失效，未记录账号的历史只保留在全部日志里。
+        if account_keys is not None:
+            entries = [row for row in entries if not row.account_key or row.account_key in account_keys]
+        size = len(entries)
         all_items = str(limit).lower() == "all"
         try:
             count = size if all_items else max(1, min(int(limit), 5000))
         except (TypeError, ValueError):
             count = 100
         scope = "all" if all_items else str(count)
+        if account_keys is not None:
+            scope += ":" + ",".join(sorted(account_keys))
         prefix = f"{history.version}:{scope}:"
         previous = cursor[len(prefix):] if cursor and cursor.startswith(prefix) else ""
         offset = int(previous) if previous.isdecimal() and len(previous) <= 18 else -1
         delta = 0 <= offset <= size
         length = min(count, size - offset) if delta else count
         result = {
-            "items": [entry.to_dict() for entry in history.entries[:length]],
+            "items": [entry.to_dict() for entry in entries[:length]],
             "cursor": f"{prefix}{size}",
             "delta": delta,
         }
         # 和游标共用同一历史快照。无变化时跳过重算，避免轮询反复传输估值。
         if estimate and (not delta or length):
-            result["estimates"] = estimate(history.entries, count)
+            result["estimates"] = estimate(entries, count)
         return result
 
     def account_entries(self) -> list[RequestLogEntry]:
@@ -290,7 +298,7 @@ class RequestLogStore:
         if self.path is None:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as file:
+        with LOG_WRITE_LOCK, self.path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(entry.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
@@ -368,6 +376,8 @@ def _entry_from_usage_event(
             duration_ms=0,
             usage=usage,
             request_id=request_id,
+            # 新用量即使单独导入也必须遵循当前账号的可见范围。
+            account_key=item.get("account_key") if isinstance(item.get("account_key"), str) else None,
             error=None,
         )
     except (KeyError, TypeError, ValueError):

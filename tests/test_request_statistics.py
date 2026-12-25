@@ -35,7 +35,7 @@ def test_independent_cycles_and_accounts():
     record(store, SHORT, window(300, SHORT + 18000, 100), window(10080, WEEK, 55, 0.4))
     record(store, SHORT, window(10080, WEEK, 0), key="b", usage=False, status=429)
     record(store, SHORT, window(10080, WEEK, 0), key=None)
-    accounts = {item["key"]: item["cycles"] for item in request_statistics(store, [])["accounts"]}
+    accounts = {item["key"]: item["cycles"] for item in request_statistics(store, None)["accounts"]}
     assert set(accounts) == {"a", "b"}
     first, second, week = accounts["a"]
     assert first == {
@@ -64,7 +64,7 @@ def test_only_assign_known_intervals(tmp_path):
         for at in [START - 1, START, SHORT - 100, SHORT + 17900, SHORT + 19999, None]:
             stamp = datetime.fromtimestamp(at, UTC).isoformat() if at else "bad-date"
             print(json.dumps({**item, "id": stamp, "timestamp": stamp}), file=file)
-    cycles = request_statistics(store, [])["accounts"][0]["cycles"]
+    cycles = request_statistics(store, None)["accounts"][0]["cycles"]
     assert [c["requests"] for c in cycles] == [2, 2, 1]
     assert cycles[0]["end_at"] == cycles[1]["start_at"] == SHORT - 100
 

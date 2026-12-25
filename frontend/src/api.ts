@@ -7,6 +7,7 @@ import type {
   CodexUsageSnapshot,
   ParsedChatStreamEvent,
   QuotaEstimates,
+  LogAccount,
   RequestLogItem,
   RequestStatistics,
   OAuthAccountsSnapshot,
@@ -281,7 +282,7 @@ export async function cancelOAuthLogin(apiKey: string, sessionId: string): Promi
 // 初次读取整个范围，之后按服务端游标接收新增行。旧服务未提供游标时仍兼容全量结果。
 export async function fetchRequestLogs(
   apiKey: string, limit: number | "all", signal: AbortSignal, cursor?: string
-): Promise<{ items: RequestLogItem[]; cursor?: string; delta?: boolean; estimates?: Record<string, QuotaEstimates> }> {
+): Promise<{ accounts?: LogAccount[]; items: RequestLogItem[]; cursor?: string; delta?: boolean; estimates?: Record<string, QuotaEstimates> }> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) params.set("cursor", cursor);
   const response = await fetch(`/admin/requests?${params}`, {

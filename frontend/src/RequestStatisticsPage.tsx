@@ -1,6 +1,7 @@
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import { AccountSelect } from "./AccountSelect";
 import { fetchRequestStatistics } from "./api";
 import { formatCompactNumber, formatNumber } from "./dashboard";
 import { formatLogTimestamp } from "./requestLogs";
@@ -197,7 +198,7 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
   apiKey: string; initialAccount: string; onBack: () => void;
 }) {
   const [data, setData] = useState<RequestStatistics>();
-  const [key, setKey] = useState(initialAccount.startsWith("key:") ? initialAccount.slice(4) : "");
+  const [key, setKey] = useState(initialAccount === "all" ? "" : initialAccount);
   const [metric, setMetric] = useState<Metric>("Tokens");
   const [range, setRange] = useState("7");
   const [start, setStart] = useState("");
@@ -210,7 +211,6 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
     setData(snapshot);
     setKey((previous) => {
       if (snapshot.accounts.some((a) => a.key === previous)) return previous;
-      if (initialAccount !== "all") return "";
       return snapshot.accounts.find((a) => a.cycles.length)?.key ?? snapshot.accounts[0]?.key ?? "";
     });
   });
@@ -242,16 +242,9 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
       </header>
       <div className="statistics-body">
         {error && <div className="banner error" role="alert">{error}</div>}
-        {data && (data.accounts.length === 0 ? <p>暂无可统计的账号</p> : <>
+        {data && (data.accounts.length === 0 ? <p>暂无已登录账号</p> : <>
           <div className="statistics-controls">
-            <select aria-label="统计账号" value={key} onChange={(event) => setKey(event.target.value)}>
-              {!key && <option value="">请选择有账号标识的记录</option>}
-              {data.accounts.map((a) => (
-                <option value={a.key} key={a.key}>
-                  {[a.alias || "账号", a.plan && a.plan !== "unknown" ? a.plan : "", "…" + a.key.slice(-6)].filter(Boolean).join(" · ")}
-                </option>
-              ))}
-            </select>
+            <AccountSelect label="统计账号" accounts={data.accounts} value={key} onChange={setKey} />
             <div className="range-segments" role="group" aria-label="图表指标">
               {(Object.keys(metrics) as Metric[]).map((name) => (
                 <button key={name} className={metric === name ? "active" : ""} aria-pressed={metric === name}
@@ -268,7 +261,7 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
               <input aria-label="结束日期" type="date" value={end} min={start} onChange={(event) => setEnd(event.target.value)} />
             </>}
           </div>
-          {!account ? <p>旧日志缺少账号标识，请选择统计账号。</p> : !windows.length ?
+          {!account ? <p>请选择统计账号。</p> : !windows.length ?
             <p>该账号暂无可识别的额度周期。需要带重置时间的额度快照。</p> : <>
               <div className="cycle-summaries">
                 {windows.map(({ label, cycles }) => (

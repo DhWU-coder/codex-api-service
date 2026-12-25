@@ -179,6 +179,17 @@ const requestLogItems = [
   }
 ];
 
+// 账号菜单和系统原生下拉框的交互不同，按用户可见的选项选择账号。
+function chooseAccount(control: HTMLElement, name: RegExp) {
+  fireEvent.click(control);
+  fireEvent.click(screen.getByRole("option", { name }));
+}
+
+const loggedIn = [
+  { key: "account-a", alias: "owner@example.com", plan: "plus" },
+  { key: "account-b", alias: "owner@example.com", plan: "pro" }
+];
+
 describe("App theme mode", () => {
   let capturedRequests: Array<{ url: string; method: string; body?: unknown }> = [];
   let healthEndpointAvailable = true;
@@ -186,6 +197,7 @@ describe("App theme mode", () => {
   let healthResponse = adminHealth;
   let modelCatalogResponse = adminModelCatalog;
   let requestLogsResponse: RequestLogItem[] = requestLogItems;
+  let logAccounts = loggedIn;
   let oauthLoginStartResponse: Record<string, unknown> | null = null;
   let oauthActiveLoginResponse: Record<string, unknown> | null = null;
   let oauthAccountsResponse = oauthAccountsStatus;
@@ -198,6 +210,7 @@ describe("App theme mode", () => {
     healthResponse = { ...adminHealth, oauth: { ...adminHealth.oauth } };
     modelCatalogResponse = adminModelCatalog;
     requestLogsResponse = requestLogItems;
+    logAccounts = loggedIn;
     oauthLoginStartResponse = null;
     oauthActiveLoginResponse = null;
     oauthAccountsResponse = oauthAccountsStatus;
@@ -268,13 +281,13 @@ describe("App theme mode", () => {
           return Response.json({ as_of: start + 9000, accounts: [
             { key: "account-b", alias: "owner@example.com", plan: "pro", cycles: [week] },
             { key: "account-a", alias: "owner@example.com", plan: "plus", cycles: [previous, short, week] },
-            { key: "account-c", alias: "历史账号", plan: null, cycles: [] }
+            { key: "account-c", alias: "新账号", plan: null, cycles: [] }
           ] });
         }
         if (url.startsWith("/admin/requests")) {
           const limit = new URL(url, "http://test").searchParams.get("limit") || "1000";
           const items = limit === "all" ? requestLogsResponse : requestLogsResponse.slice(0, Number(limit));
-          return new Response(JSON.stringify({ items, cursor: "logs:1", delta: false }), { status: 200 });
+          return new Response(JSON.stringify({ items, accounts: logAccounts, cursor: "logs:1", delta: false }), { status: 200 });
         }
         if (url === "/admin/health") {
           if (!healthEndpointAvailable) {
@@ -758,7 +771,7 @@ describe("App theme mode", () => {
       expect(await screen.findByText("等待重新授权")).toBeTruthy();
       expect(screen.queryByRole("dialog", { name: "额度详情" })).toBeNull();
       fireEvent.click(within(card).getByRole("button", { name: "删除" }));
-      expect(confirm).toHaveBeenCalledWith("确认删除 账号 A？");
+      expect(confirm).toHaveBeenCalledWith("确认删除 账号 A（…ount-a）并清空该账号的请求和用量日志？此操作无法撤销。");
       expect(screen.queryByRole("dialog", { name: "额度详情" })).toBeNull();
     } finally {
       confirm.mockRestore();
@@ -1514,7 +1527,7 @@ describe("App theme mode", () => {
   it("统计卡和图表标明历史系数和超出整轮额度的外推", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
-    await screen.findByRole("option", { name: "owner@example.com" });
+    await screen.findByText("/v1/responses");
     // 估算可能因历史样本不具代表性而超出整轮额度，不能默默截断。
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
       as_of: 1790000100, accounts: [{ key: "account-a", cycles: [{
@@ -1533,7 +1546,7 @@ describe("App theme mode", () => {
   it("仅缩写 Tokens 纵轴，统计卡片和周期明细保留千分位数字", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
-    await screen.findByRole("option", { name: "owner@example.com" });
+    await screen.findByText("/v1/responses");
     // 用同一账号的两种窗口覆盖百万与十亿刻度，缩短日期范围后再验证千级刻度。
     const now = new Date(2026, 11, 25, 12).getTime() / 1000;
     const cycle = (minutes: number, start: number, total: number) => ({
@@ -1564,14 +1577,14 @@ describe("App theme mode", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
     const logs = await screen.findByLabelText("日志账号筛选");
-    await within(logs).findByRole("option", { name: "owner@example.com" });
-    fireEvent.change(logs, { target: { value: "key:account-a" } });
+    await screen.findByText("/v1/responses");
+    chooseAccount(logs, /…ount-a/);
     fireEvent.change(screen.getByLabelText("日志状态筛选"), { target: { value: "success" } });
     fireEvent.change(screen.getByPlaceholderText("搜索日志"), { target: { value: "responses" } });
     fireEvent.scroll(screen.getByRole("table"), { target: { scrollTop: 144, scrollLeft: 90 } });
     fireEvent.click(screen.getByRole("button", { name: "请求统计" }));
     expect(screen.queryByRole("table")).toBeNull();
-    const account = await screen.findByLabelText("统计账号") as HTMLSelectElement;
+    const account = await screen.findByLabelText("统计账号") as HTMLButtonElement;
     expect(account.value).toBe("account-a");
     const current = within(screen.getByLabelText("当前 5h 周期"));
     expect(current.getByText("173,048")).toBeTruthy();
@@ -1591,11 +1604,11 @@ describe("App theme mode", () => {
     // 日期变化后图表重新定位到所选范围内的最后一轮，跨天的周窗口仍然可见。
     expect(within(screen.getByLabelText("5h 周期图")).getAllByRole("button")).toHaveLength(1);
     expect(within(screen.getByLabelText("Weekly 周期图")).getAllByRole("button")).toHaveLength(1);
-    fireEvent.change(account, { target: { value: "account-b" } });
+    chooseAccount(account, /…ount-b/);
     expect(screen.queryByLabelText("5h 周期图")).toBeNull();
     expect(screen.getByLabelText("Weekly 周期图")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "返回请求日志" }));
-    expect((screen.getByLabelText("日志账号筛选") as HTMLSelectElement).value).toBe("key:account-a");
+    expect((screen.getByLabelText("日志账号筛选") as HTMLButtonElement).value).toBe("account-a");
     expect((screen.getByLabelText("日志状态筛选") as HTMLSelectElement).value).toBe("success");
     expect(screen.getByDisplayValue("responses")).toBeTruthy();
     expect(screen.getByRole("table").scrollTop).toBe(144);
@@ -1610,11 +1623,11 @@ describe("App theme mode", () => {
     // 日志未选账号时优先展示有周期的账号。没有窗口时不能沿用上个账号的图。
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
-    await screen.findByRole("option", { name: "owner@example.com" });
+    await screen.findByText("/v1/responses");
     fireEvent.click(screen.getByRole("button", { name: "请求统计" }));
-    const account = await screen.findByLabelText("统计账号") as HTMLSelectElement;
+    const account = await screen.findByLabelText("统计账号") as HTMLButtonElement;
     expect(account.value).toBe("account-b");
-    fireEvent.change(account, { target: { value: "account-a" } });
+    chooseAccount(account, /…ount-a/);
     fireEvent.change(screen.getByLabelText("图表日期范围"), { target: { value: "custom" } });
     fireEvent.change(screen.getByLabelText("开始日期"), { target: { value: "2026-12-24" } });
     fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: "2026-12-24" } });
@@ -1625,7 +1638,7 @@ describe("App theme mode", () => {
     expect(account.value).toBe("account-a");
     fireEvent.change(screen.getByLabelText("结束日期"), { target: { value: "2026-12-23" } });
     expect(screen.getByRole("alert").textContent).toContain("结束日期不能早于开始日期");
-    fireEvent.change(account, { target: { value: "account-c" } });
+    chooseAccount(account, /…ount-c/);
     expect(screen.getByText(/该账号暂无可识别的额度周期/)).toBeTruthy();
     expect(screen.queryByLabelText("Weekly 周期图")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "请求日志" }));
@@ -1641,7 +1654,7 @@ describe("App theme mode", () => {
     vi.useFakeTimers();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "请求日志" })));
     const table = screen.getByRole("table");
-    fireEvent.change(screen.getByLabelText("日志账号筛选"), { target: { value: "key:account-a" } });
+    chooseAccount(screen.getByLabelText("日志账号筛选"), /…ount-a/);
     fireEvent.scroll(table, { target: { scrollTop: 151, scrollLeft: 99 } });
     fireEvent.click(within(table).getByText("/log/3"));
     const fetch = vi.mocked(globalThis.fetch);
@@ -1707,11 +1720,11 @@ describe("App theme mode", () => {
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
-    await screen.findByRole("option", { name: "owner@example.com" });
+    await screen.findByText("/v1/responses");
     vi.useFakeTimers();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "请求统计" })));
-    const account = screen.getByLabelText("统计账号") as HTMLSelectElement;
-    fireEvent.change(account, { target: { value: "account-a" } });
+    const account = screen.getByLabelText("统计账号") as HTMLButtonElement;
+    chooseAccount(account, /…ount-a/);
     fireEvent.change(screen.getByLabelText("图表日期范围"), { target: { value: "all" } });
     fireEvent.click(screen.getByRole("button", { name: "额度消耗" }));
     const counts = () => capturedRequests.filter((r) => r.url === "/admin/requests/statistics").length;
@@ -1751,13 +1764,12 @@ describe("App theme mode", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
     const account = await screen.findByRole("combobox", { name: "日志账号筛选" });
-    const ownerOption = await within(account).findByRole("option", { name: "owner@example.com" }) as HTMLOptionElement;
-    expect(within(account).getAllByRole("option")).toHaveLength(4);
+    await screen.findByText("/v1/other");
     const table = screen.getByRole("table", { name: "请求日志表格" });
     fireEvent.scroll(table, { target: { scrollTop: 144 } });
     fireEvent.click(within(table).getByText("/v1/other"));
     expect(await screen.findByRole("dialog", { name: "请求详情" })).toBeTruthy();
-    fireEvent.change(account, { target: { value: ownerOption.value } });
+    chooseAccount(account, /…ount-a/);
     expect(table.scrollTop).toBe(0);
     expect(screen.queryByRole("dialog", { name: "请求详情" })).toBeNull();
     expect(screen.getByText("2 条记录，1 条成功，20 tokens")).toBeTruthy();
@@ -1773,41 +1785,67 @@ describe("App theme mode", () => {
     expect(within(table).getByText("/v1/failed")).toBeTruthy();
     fireEvent.change(search, { target: { value: "" } });
     fireEvent.change(status, { target: { value: "all" } });
-    const unknown = within(account).getByRole("option", { name: "未记录账号" }) as HTMLOptionElement;
-    fireEvent.change(account, { target: { value: unknown.value } });
-    expect(screen.getByText("1 条记录，1 条成功，40 tokens")).toBeTruthy();
-    fireEvent.change(account, { target: { value: "all" } });
+    chooseAccount(account, /全部账号/);
     expect(screen.getByText("4 条记录，3 条成功，80 tokens")).toBeTruthy();
     expect(capturedRequests.filter((request) => request.url.startsWith("/admin/requests"))).toHaveLength(1);
   });
 
-  it("区分同名账号，刷新保留选择，加载范围不再包含该账号时回到全部", async () => {
-    // 下拉框用账号键区分同名账号，只有别名的历史日志也能独立筛选。
+  it("仅列出登录账号，区分同名套餐，账号失效时回到全部", async () => {
+    // 旧别名和无标识日志不应成为菜单项，切换加载数量后仍保留有效选择。
     const owner = requestLogItems[1];
     requestLogsResponse = [
-      { ...owner, account_key: "123456aaaaaa" },
-      { ...owner, id: "second", account_key: "123456bbbbbb", path: "/second" },
-      { ...owner, id: "legacy", account_key: null, path: "/legacy" },
-      { ...owner, id: "key-only", account_key: "123456cccccc", account_alias: null, path: "/key-only" }
+      owner,
+      { ...owner, id: "second", account_key: "account-b", path: "/second" },
+      { ...owner, id: "legacy", account_alias: "历史账号", account_key: null, path: "/legacy" }
     ];
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
-    const filter = await screen.findByLabelText("日志账号筛选") as HTMLSelectElement;
-    const option = await within(filter).findByRole("option", { name: "owner@example.com（bbbbbb）" }) as HTMLOptionElement;
-    expect(within(filter).getByText("owner@example.com（aaaaaa）")).toBeTruthy();
-    expect(within(filter).getByText("owner@example.com（仅别名）")).toBeTruthy();
-    expect(within(filter).getByText("账号 cccccc")).toBeTruthy();
-    fireEvent.change(filter, { target: { value: option.value } });
+    await screen.findByText("/second");
+    const filter = screen.getByLabelText("日志账号筛选") as HTMLButtonElement;
+    fireEvent.click(filter);
+    expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(3);
+    expect(screen.queryByRole("option", { name: /历史账号/ })).toBeNull();
+    expect(screen.getByRole("option", { name: /owner@example.com.*plus.*…ount-a/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("option", { name: /owner@example.com.*pro.*…ount-b/i }));
     expect(screen.getAllByRole("row")).toHaveLength(2);
     expect(screen.getByText("/second")).toBeTruthy();
-    requestLogsResponse = [{ ...requestLogsResponse[1], path: "/updated" }, owner];
-    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
-    expect(await screen.findByText("/updated")).toBeTruthy();
-    expect(screen.queryByText("/v1/responses")).toBeNull();
     requestLogsResponse = [owner];
     fireEvent.change(screen.getByLabelText("日志加载数量"), { target: { value: "100" } });
+    await waitFor(() => expect(screen.queryByText("/second")).toBeNull());
+    expect(filter.value).toBe("account-b");
+    logAccounts = [loggedIn[0]];
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     expect(await screen.findByText("/v1/responses")).toBeTruthy();
     expect(filter.value).toBe("all");
+  });
+
+  it("统计菜单支持键盘和点外关闭，刷新后移除已注销账号并处理空列表", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    await screen.findByText("/v1/responses");
+    chooseAccount(screen.getByLabelText("日志账号筛选"), /…ount-a/);
+    fireEvent.click(screen.getByRole("button", { name: "请求统计" }));
+    const control = await screen.findByLabelText("统计账号") as HTMLButtonElement;
+    fireEvent.keyDown(control, { key: "Enter" });
+    expect(within(screen.getByRole("listbox")).getByRole("option", { selected: true }).textContent).toContain("…ount-a");
+    fireEvent.keyDown(control, { key: "Home" });
+    fireEvent.keyDown(control, { key: "Enter" });
+    expect(control.value).toBe("account-b");
+    fireEvent.keyDown(control, { key: "ArrowDown" });
+    fireEvent.keyDown(control, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.click(control);
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({
+      as_of: 1790000100, accounts: [{ ...loggedIn[0], cycles: [] }]
+    }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(control.value).toBe("account-a"));
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({ as_of: 1790000100, accounts: [] }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText("暂无已登录账号")).toBeTruthy();
+    expect(screen.queryByLabelText("统计账号")).toBeNull();
   });
 
   it("按本地时区在同一单元格展示日期和时间，跨日时与详情保持一致", async () => {
