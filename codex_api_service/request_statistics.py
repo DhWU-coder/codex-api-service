@@ -5,15 +5,18 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from math import sumprod
 import time
 from typing import Any
 
+from .quota_calibration import (
+    RESET_DRIFT_SECONDS, ModelKey, Samples, TokenParts, completed_at, model_key, paired_drops, token_parts,
+)
 from .request_log import RequestLogEntry, RequestLogStore
 from .usage_log import extract_usage
 
-# 首次响应头的倒计时可能早于正式重置点十几秒，按组内最早时间限制归并范围。
-RESET_DRIFT_SECONDS = 60
+# 日志列表按请求和窗口读取重算值，原始响应头不变。
+type Estimates = dict[str, dict[int, dict[str, Any]]]
 
 
 @dataclass
@@ -28,6 +31,10 @@ class _Cycle:
     reported: int = 0
     estimate: float = 0
     estimated: int = 0
+    historical: int = 0
+    records: dict[ModelKey, list[tuple[str, TokenParts, float | None]]] = field(
+        default_factory=lambda: defaultdict(list)
+    )
     first: tuple[float, float] | None = None
     last: tuple[float, float] | None = None
 
@@ -38,18 +45,51 @@ class _Cycle:
         if self.last is None or at > self.last[0]:
             self.last = (at, remaining)
 
-    def record(self, entry: RequestLogEntry, estimate: float | None) -> None:
+    def record(self, entry: RequestLogEntry, original: float | None) -> None:
         self.requests += 1
         if 200 <= entry.status_code < 400:
             self.successes += 1
-            if estimate is not None:
-                self.estimate += estimate
-                self.estimated += 1
+            key, parts = model_key(entry), token_parts(entry)
+            if key and parts:
+                self.records[key].append((entry.id, parts, original))
         # 与请求日志使用相同的真实用量，缓存和推理明细不重复加到总量里。
         usage = extract_usage(entry.usage)
         if usage is not None:
             self.reported += 1
             self.usage.update(usage)
+
+    def calibrate(
+        self, minutes: int, drops: dict[str, dict[int, float]], history: dict[ModelKey, Samples],
+        estimates: Estimates | None,
+    ) -> None:
+        """先用本轮全部有效配对校准，再回算本轮请求。历史样本只供后续周期借用。"""
+        for key, records in self.records.items():
+            local = Samples()
+            for entry_id, parts, _ in records:
+                if (sample := drops.get(entry_id)) and minutes in sample:
+                    local.add(parts, sample, minutes)
+
+            # 先确定本轮所用系数，再把样本放入历史，防止稀疏的新样本污染借用的系数。
+            weights = local.rates()
+            historical = weights is None
+            count = local.count
+            if historical:
+                weights = history[key].rates()
+                count = history[key].count
+            for entry_id, parts, original in records:
+                estimate = original
+                if weights:
+                    estimate = sumprod(parts, weights)
+                    self.historical += int(historical)
+                    if estimates is not None:
+                        estimates.setdefault(entry_id, {})[minutes] = {
+                            "estimate_pp": estimate, "samples": count, "historical": historical,
+                        }
+                if estimate is not None:
+                    self.estimate += estimate
+                    self.estimated += 1
+                if (sample := drops.get(entry_id)) and minutes in sample:
+                    history[key].add(parts, sample, minutes)
 
     def summary(self, minutes: int) -> dict[str, Any]:
         drop = None
@@ -60,11 +100,15 @@ class _Cycle:
             "requests": self.requests, "successes": self.successes,
             "usage": dict(self.usage) if self.reported else None, "reported": self.reported,
             "estimate_pp": self.estimate if self.estimated else None, "estimated": self.estimated,
+            **({"historical": self.historical} if self.historical else {}),
             "observed_pp": drop,
         }
 
 
-def _cycles(entries: list[RequestLogEntry], account: dict[str, Any], minutes: int, now: float) -> list[dict[str, Any]]:
+def _cycles(
+    entries: list[RequestLogEntry], account: dict[str, Any], minutes: int, now: float,
+    drops: dict[str, dict[int, float]], estimates: Estimates | None,
+) -> list[dict[str, Any]]:
     """先确定真实周期，再将同一窗口的每个请求最多归入其中一轮。"""
     seconds = minutes * 60
     resets: Counter[int] = Counter()
@@ -123,13 +167,8 @@ def _cycles(entries: list[RequestLogEntry], account: dict[str, Any], minutes: in
             cycle.record(entry, sample.estimate_pp)
             continue
         # 无该窗口快照时只接受落在已知半开区间内的记录，空档和更早的历史不补算。
-        try:
-            if entry.quota:
-                at = entry.quota.observed_at
-            else:
-                stamp = datetime.fromisoformat(entry.timestamp)
-                at = (stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)).timestamp()
-        except (ValueError, OverflowError, OSError):
+        at = entry.quota.observed_at if entry.quota else completed_at(entry)
+        if at is None:
             continue
         index = bisect_right(starts, at) - 1
         if index >= 0 and at < cycles[index].end:
@@ -140,13 +179,32 @@ def _cycles(entries: list[RequestLogEntry], account: dict[str, Any], minutes: in
         current = by_reset[live_reset]
         if current.start <= at < current.end and live.get("remainingPercent") is not None:
             current.observe(at, live["remainingPercent"])
+    history: dict[ModelKey, Samples] = defaultdict(Samples)
+    for cycle in cycles:
+        cycle.calibrate(minutes, drops, history, estimates)
     return [cycle.summary(minutes) for cycle in cycles]
 
 
 def request_statistics(store: RequestLogStore, accounts: list[dict[str, Any]]) -> dict[str, Any]:
     """一次返回各账号的轻量周期摘要，账号重命名、同名或切换授权不影响归属。"""
+    return _summarize(store.account_entries(), accounts)
+
+
+def request_estimates(entries: list[RequestLogEntry], count: int, accounts: list[dict[str, Any]]) -> Estimates:
+    """校准使用同一份完整历史，返回范围覆盖加载中的旧行，方便增量刷新后同步重算值。"""
+    keys = {e.account_key for e in entries[:count] if e.account_key}
+    estimates: Estimates = {}
+    if keys:
+        _summarize([e for e in entries if e.account_key in keys], accounts, estimates)
+    return {e.id: estimates[e.id] for e in entries[:count] if e.id in estimates}
+
+
+def _summarize(
+    records: list[RequestLogEntry], accounts: list[dict[str, Any]], estimates: Estimates | None = None,
+) -> dict[str, Any]:
+    """统计页和日志页共用周期归属及校准过程，统计页不构造逐条估值表。"""
     grouped: dict[str, list[RequestLogEntry]] = defaultdict(list)
-    for entry in store.account_entries():
+    for entry in records:
         if entry.account_key:
             grouped[entry.account_key].append(entry)
     now = time.time()
@@ -155,9 +213,11 @@ def request_statistics(store: RequestLogStore, accounts: list[dict[str, Any]]) -
     for key in dict.fromkeys([*active, *grouped]):
         account = active.get(key, {})
         entries = grouped[key]
+        drops = paired_drops(entries)
         alias = account.get("alias") or next((e.account_alias for e in entries if e.account_alias), None)
         result.append({
             "key": key, "alias": alias, "plan": (account.get("usage") or {}).get("planType"),
-            "cycles": [row for minutes in (300, 10080) for row in _cycles(entries, account, minutes, now)],
+            "cycles": [row for minutes in (300, 10080)
+                       for row in _cycles(entries, account, minutes, now, drops, estimates)],
         })
     return {"as_of": now, "accounts": result}

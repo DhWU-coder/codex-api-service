@@ -640,6 +640,18 @@ class OAuthAccountPool:
         await self.store.delete(key)
         self._rebuild_runtimes()
 
+    def usage_for_statistics(self) -> list[dict[str, Any]]:
+        """日志轮询仅读取内存中的额度与归属，不检查凭据或更新调度状态。"""
+        now = time.time()
+        return [
+            {
+                "key": runtime.record.key, "alias": runtime.record.alias, "usage": runtime.usage,
+                "lastSuccessfulRefreshAt": runtime.last_successful_refresh_at,
+                "usageStale": runtime.usage_stale(now),
+            }
+            for runtime in self.runtimes.values()
+        ]
+
     def snapshot(self) -> dict[str, Any]:
         """返回不包含 token 的多账号管理快照。"""
         self._rebuild_runtimes()

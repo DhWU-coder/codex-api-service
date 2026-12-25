@@ -81,6 +81,7 @@ import type {
   OAuthAccountSnapshot,
   OAuthLoginSession,
   ModelRequestConfigRow,
+  QuotaEstimates,
   RequestLogItem
 } from "./types";
 
@@ -777,6 +778,7 @@ export function App() {
   const [status, setStatus] = useState("就绪");
   const [error, setError] = useState("");
   const [logs, setLogs] = useState<RequestLogItem[]>([]);
+  const [estimates, setEstimates] = useState<Record<string, QuotaEstimates>>({});
   const [health, setHealth] = useState<AdminHealth | null>(null);
   const [healthError, setHealthError] = useState("");
   const [config, setConfig] = useState<AdminConfig | null>(null);
@@ -936,6 +938,7 @@ export function App() {
   }, [apiKey, requestLogLimit]);
   useEffect(() => {
     setLogs([]);
+    setEstimates({});
     setSelectedLog(null);
     setLogAccountFilter("all");
   }, [apiKey]);
@@ -1472,10 +1475,12 @@ export function App() {
   const logAnchor = useRef<{ id: string; offset: number } | null>(null);
   const logRefresh = useVisibleRefresh(
     activeTab === "logs" && !showStatistics, 10_000, loadLogs,
-    ({ items, cursor, delta }) => {
+    ({ items, cursor, delta, estimates }) => {
       const firstPage = !logCursor.current;
       logCursor.current = cursor;
       if (delta && !items.length) return;
+      // 新样本可能改写本周期旧请求的估值，详情和列表始终使用同一版结果。
+      setEstimates(estimates ?? {});
       // 顶部自然跟随最新请求，向下翻阅时按筛选后的首条可见记录恢复偏移。
       const top = logScrollRef.current?.scrollTop ?? 0;
       const row = filteredLogs[Math.floor(top / LOG_ROW_HEIGHT)];
@@ -2104,7 +2109,7 @@ export function App() {
                 <div role="columnheader">耗时</div>
                 <div role="columnheader">Tokens</div>
                 <div role="columnheader" title="收到响应头时的剩余额度">剩余（5h / 周）</div>
-                <div role="columnheader" title="按历史 Tokens 比例粗估，点击查看快照和样本数">估算消耗（5h / 周）</div>
+                <div role="columnheader" title="按账号、模型和服务档位校准，点击查看快照和样本数">估算消耗（5h / 周）</div>
                 <div role="columnheader">输入</div>
                 <div role="columnheader">输出</div>
                 <div role="columnheader">推理</div>
@@ -2142,7 +2147,7 @@ export function App() {
                         </div>
                         <div role="cell">{item.duration_ms}ms</div>
                         <div role="cell">{item.usage?.total ?? "-"}</div>
-                        <QuotaCells quota={item.quota} />
+                        <QuotaCells quota={item.quota} estimates={estimates[item.id]} />
                         <div role="cell">{item.usage?.input ?? "-"}</div>
                         <div role="cell">{item.usage?.output ?? "-"}</div>
                         <div role="cell">{item.usage?.reasoning ?? "-"}</div>
@@ -2906,7 +2911,7 @@ export function App() {
                 </div>
               </section>
 
-              {selectedLog.quota ? <QuotaDetails quota={selectedLog.quota} /> : null}
+              <QuotaDetails quota={selectedLog.quota} estimates={estimates[selectedLog.id]} />
 
               {selectedLog.error ? (
                 <section className="request-detail-section request-detail-error">

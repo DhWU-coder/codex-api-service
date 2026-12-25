@@ -221,6 +221,13 @@ export type RequestQuota = {
   }[];
 };
 
+// 校准后的估值与上游快照分开，旧日志即使没有快照也可以按用量估算。
+export type QuotaEstimates = Partial<Record<300 | 10080, {
+  estimate_pp: number;
+  samples: number;
+  historical: boolean;
+}>>;
+
 // 统计接口只返回独立周期，不在不同窗口之间合并请求或用量。
 export type RequestCycle = {
   minutes: 300 | 10080;
@@ -232,6 +239,7 @@ export type RequestCycle = {
   reported: number;
   estimate_pp: number | null;
   estimated: number;
+  historical?: number;
   observed_pp: number | null;
 };
 

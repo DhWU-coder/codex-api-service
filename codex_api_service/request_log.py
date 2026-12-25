@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -152,7 +153,10 @@ class RequestLogStore:
         """按时间倒序返回最近请求。"""
         return self.page(limit=limit)["items"]
 
-    def page(self, *, limit: int | str, cursor: str | None = None) -> dict[str, Any]:
+    def page(
+        self, *, limit: int | str, cursor: str | None = None,
+        estimate: Callable[[list[RequestLogEntry], int], dict] | None = None,
+    ) -> dict[str, Any]:
         """仅在加载范围和历史版本均匹配时返回增量，旧客户端默认读取完整范围。"""
         history = self._history()
         size = len(history.entries)
@@ -167,11 +171,15 @@ class RequestLogStore:
         offset = int(previous) if previous.isdecimal() and len(previous) <= 18 else -1
         delta = 0 <= offset <= size
         length = min(count, size - offset) if delta else count
-        return {
+        result = {
             "items": [entry.to_dict() for entry in history.entries[:length]],
             "cursor": f"{prefix}{size}",
             "delta": delta,
         }
+        # 和游标共用同一历史快照。无变化时跳过重算，避免轮询反复传输估值。
+        if estimate and (not delta or length):
+            result["estimates"] = estimate(history.entries, count)
+        return result
 
     def account_entries(self) -> list[RequestLogEntry]:
         """按新到旧读取有账号标识的完整历史，跳过无法归属的旧版用量记录。"""

@@ -33,6 +33,14 @@ function isCurrent(cycle: RequestCycle, now: number) {
   return cycle.start_at <= now && now < cycle.end_at;
 }
 
+// 保留未经截断的计算结果，超过整轮额度时明确提示外推偏差。
+function estimateNote(cycle: RequestCycle) {
+  const notes = [];
+  if (cycle.historical) notes.push(`${cycle.historical} 次沿用历史系数`);
+  if (Number(cycle.estimate_pp?.toFixed(3)) > 100) notes.push("估算超出整轮额度，偏差较大");
+  return notes.join(" · ");
+}
+
 // 按本地自然日判断相交。结束日期包含当天，跨午夜或夏令时不截断柱子。
 function dateRange(range: string, start: string, end: string, now: number): Period {
   if (range === "custom") {
@@ -68,6 +76,7 @@ function CurrentCycle({ label, cycle }: { label: string; cycle?: RequestCycle })
             <dt>本服务估算</dt>
             <dd>{percent(cycle.estimate_pp)}</dd>
             <small>覆盖 {cycle.estimated}/{cycle.successes} 次成功请求</small>
+            {estimateNote(cycle) && <div><small>{estimateNote(cycle)}</small></div>}
           </div>
           <div>
             <dt>账号观测降幅</dt>
@@ -94,6 +103,7 @@ function CycleDetails({ cycle }: { cycle: RequestCycle }) {
       <strong>{cycleTime(cycle)}</strong>
       <span>请求 {formatNumber(cycle.requests)} 次 · 成功 {formatNumber(cycle.successes)} 次</span>
       <span>本服务估算 {percent(cycle.estimate_pp)}（覆盖 {cycle.estimated}/{cycle.successes}）</span>
+      {estimateNote(cycle) && <span>{estimateNote(cycle)}</span>}
       <span>账号观测降幅 {percent(cycle.observed_pp)}</span>
       <span>Tokens {usage ? formatNumber(usage.total) : "—"}（已上报 {cycle.reported}/{cycle.requests}）</span>
       {usage && <>
@@ -266,7 +276,8 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
                 ))}
               </div>
               <p className="statistics-note">
-                只统计本服务能归入已知周期的请求。额度按窗口总量的百分比显示，估算只合计有估值的成功请求，账号降幅取首末读数之差。缺少数据时显示「—」。
+                本服务按账号、模型和服务档位，用 Tokens 估算额度消耗。新样本会更新本周期的估值，样本不足时沿用历史系数，各周期独立计数。
+                额度以各窗口总量为基准。账号降幅取首末读数之差，可能含其他客户端用量。
               </p>
               {period.from >= period.until ? <p role="alert">结束日期不能早于开始日期</p> : <>
                 {windows.map(({ label, cycles }) => (

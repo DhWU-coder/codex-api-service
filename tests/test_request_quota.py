@@ -151,6 +151,26 @@ async def test_log_quota_on_all_routes_and_reload(service, tmp_path, path, strea
 
 
 @pytest.mark.asyncio
+async def test_log_polling_only_reads_existing_account_usage(service, monkeypatch):
+    """轮询不能触发凭据检查或调度更新，且应能读取已有的当前窗口。"""
+    pool, runtime, _, client = service
+    now = time.time()
+    runtime.last_successful_refresh_at = now
+    runtime.usage = {"planType": "plus", "rateLimit": {"windows": [
+        {"limitWindowSeconds": 18000, "resetAt": int(now) + 600, "remainingPercent": 90},
+    ]}}
+
+    def unexpected_rebuild():
+        raise AssertionError("读取统计不能重建账号池")
+
+    monkeypatch.setattr(pool, "_rebuild_runtimes", unexpected_rebuild)
+    assert (await client.get("/admin/requests")).status_code == 200
+    account = (await client.get("/admin/requests/statistics")).json()["accounts"][0]
+    assert account["key"] == runtime.record.key and account["plan"] == "plus"
+    assert account["cycles"][0]["requests"] == 0 and account["cycles"][0]["estimate_pp"] is None
+
+
+@pytest.mark.asyncio
 async def test_estimate_persists_without_rewriting_history(service, tmp_path):
     """从四次串行调用校准并落盘，额度为零时实时暂停调度。"""
     pool, runtime, responses, client = service

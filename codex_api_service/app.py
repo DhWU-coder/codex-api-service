@@ -74,7 +74,7 @@ from .openai_compat import (
 )
 from .oauth_pool import OAuthAccountPool
 from .request_log import RequestLogStore
-from .request_statistics import request_statistics
+from .request_statistics import request_estimates, request_statistics
 from .request_quota import RequestQuota
 from .request_policy import resolve_request_policy
 from .usage_log import UsageLogger
@@ -607,16 +607,21 @@ def create_app(
             raise HTTPException(status_code=404, detail="OAuth account not found") from error
 
     @app.get("/admin/requests")
-    def admin_requests(request: Request, limit: str = "100", cursor: str | None = None) -> dict[str, Any]:
+    async def admin_requests(request: Request, limit: str = "100", cursor: str | None = None) -> dict[str, Any]:
         """在工作线程读取请求元数据，提供游标时优先返回新增记录。"""
         _require_local_auth(request, app_config)
-        return request_log.page(limit=limit, cursor=cursor)
+        # 与统计页使用相同的账号快照，保留原始窗口和旧版估值供客户端对照。
+        accounts = account_pool.usage_for_statistics() if account_pool else []
+        return await asyncio.to_thread(
+            request_log.page, limit=limit, cursor=cursor,
+            estimate=lambda entries, count: request_estimates(entries, count, accounts),
+        )
 
     @app.get("/admin/requests/statistics")
     async def admin_request_statistics(request: Request) -> dict[str, Any]:
         """从完整请求历史读取各账号的独立周期统计，不触发上游额度刷新。"""
         _require_local_auth(request, app_config)
-        accounts = account_pool.snapshot()["accounts"] if account_pool else []
+        accounts = account_pool.usage_for_statistics() if account_pool else []
         # 大文件读取和聚合放在工作线程，避免长时间阻塞转发中的请求。
         return await asyncio.to_thread(request_statistics, request_log, accounts)
 
