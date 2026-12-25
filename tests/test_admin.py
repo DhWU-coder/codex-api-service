@@ -546,6 +546,10 @@ async def test_admin_requests_can_list_all_persisted_entries(tmp_path: Path) -> 
         thousand_entries = await client.get("/admin/requests?limit=1000")
         five_thousand_entries = await client.get("/admin/requests?limit=5000")
         all_entries = await client.get("/admin/requests?limit=all")
+        # 轮询使用相同范围的游标，无变化时不重复发送 1200 条记录。
+        cursor = all_entries.json()["cursor"]
+        unchanged = await client.get("/admin/requests", params={"limit": "all", "cursor": cursor})
+        assert unchanged.json() == {"items": [], "delta": True, "cursor": cursor}
 
     # 默认接口仍保持最近窗口；limit=all 返回完整持久化历史，且按新到旧排序。
     assert limited.status_code == 200

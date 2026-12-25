@@ -1,5 +1,6 @@
 /* 同一入口在右侧切换视图，保持日志页原有工具栏的宽度。 */
 .request-view-title,
+.request-refresh,
 .statistics-controls,
 .cycle-chart header,
 .cycle-legend,
@@ -9,6 +10,17 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 10px 14px;
+}
+
+/* 刷新频率和最近成功时间保持低调，静默轮询不切换按钮文字。 */
+.request-refresh {
+  color: var(--page-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.request-refresh .secondary-button {
+  font-size: 16px;
 }
 
 .request-view-title .secondary-button {

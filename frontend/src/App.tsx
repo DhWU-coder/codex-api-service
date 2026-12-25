@@ -62,7 +62,8 @@ import {
   requestDefaultsForModel,
   serializeModelRequestOverrides
 } from "./modelRequestConfig";
-import { calculateVirtualLogWindow } from "./logVirtualization";
+import { calculateVirtualLogWindow, LOG_ROW_HEIGHT } from "./logVirtualization";
+import { useVisibleRefresh } from "./useVisibleRefresh";
 import { formatLogTimestamp, logAccountId, logAccountOptions } from "./requestLogs";
 import { QuotaCells, QuotaDetails } from "./RequestQuota";
 import { RequestStatisticsPage } from "./RequestStatisticsPage";
@@ -804,13 +805,16 @@ export function App() {
     summarizeRequestLogs([], { preset: "today", recentDays: 7 })
   );
   const [requestLogLimit, setRequestLogLimit] = useState<number | "all">(1000);
-  const [isLoadingLogs, setIsLoadingLogs] = useState(false);
+  const logCursor = useRef<string | undefined>(undefined);
   const [showStatistics, setShowStatistics] = useState(false);
   const savedLogPosition = useRef<{ top: number; left: number } | null>(null);
   const [logSearch, setLogSearch] = useState("");
   const [logAccountFilter, setLogAccountFilter] = useState("all");
   const [logStatusFilter, setLogStatusFilter] = useState("all");
-  const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
+  // 详情保留打开时的记录，即使后续新增请求将它挤出最近记录范围也不会关闭。
+  const [selectedLog, setSelectedLog] = useState<RequestLogItem | null>(null);
+  const selectedLogId = selectedLog?.id;
+  const selectedAccountLabel = useRef("");
   const [logScrollTop, setLogScrollTop] = useState(0);
   const [logViewportHeight, setLogViewportHeight] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -926,23 +930,17 @@ export function App() {
     }
   }, [apiKey, dashboardPreset, dashboardRecentDays]);
 
-  // 仅在进入日志页或主动刷新时读取明细，默认加载最近 1000 条。
-  const loadLogs = useCallback(async (limit: number | "all" = requestLogLimit) => {
-    try {
-      setError("");
-      setIsLoadingLogs(true);
-      const items = await fetchRequestLogs(apiKey, limit);
-      setLogs(items);
-      // 加载范围变化时只保留仍有记录的账号，避免下拉框与表格筛选条件不一致。
-      setLogAccountFilter((current) =>
-        current !== "all" && items.some((item) => logAccountId(item) === current) ? current : "all"
-      );
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "请求日志读取失败");
-    } finally {
-      setIsLoadingLogs(false);
-    }
+  // 不同密钥和加载范围不能共用增量游标。
+  useEffect(() => {
+    logCursor.current = undefined;
   }, [apiKey, requestLogLimit]);
+  useEffect(() => {
+    setLogs([]);
+    setSelectedLog(null);
+    setLogAccountFilter("all");
+  }, [apiKey]);
+  const loadLogs = useCallback((signal: AbortSignal) =>
+    fetchRequestLogs(apiKey, requestLogLimit, signal, logCursor.current), [apiKey, requestLogLimit]);
 
   // 读取当前 OAuth 账号的 Codex 额度状态，失败只影响独立页面。
   const loadCodexUsage = useCallback(async () => {
@@ -1460,15 +1458,48 @@ export function App() {
     });
   }, [logSearch, logAccountFilter, logStatusFilter, logs]);
 
-  // 日志页摘要只统计当前已加载且经过筛选的明细。
-  const loadedLogSummary = useMemo(
-    () => summarizeRequestLogs(filteredLogs, { preset: "all" }),
-    [filteredLogs]
+  // 日志页只需要三个数字，增量到达时无需再构造整套看板图表。
+  const loadedLogSummary = useMemo(() => {
+    let successCount = 0;
+    let totalTokens = 0;
+    for (const row of filteredLogs) {
+      if (row.status_code >= 200 && row.status_code < 400) successCount++;
+      totalTokens += row.usage?.total ?? 0;
+    }
+    return { requestCount: filteredLogs.length, successCount, totalTokens };
+  }, [filteredLogs]);
+
+  const logAnchor = useRef<{ id: string; offset: number } | null>(null);
+  const logRefresh = useVisibleRefresh(
+    activeTab === "logs" && !showStatistics, 10_000, loadLogs,
+    ({ items, cursor, delta }) => {
+      const firstPage = !logCursor.current;
+      logCursor.current = cursor;
+      if (delta && !items.length) return;
+      // 顶部自然跟随最新请求，向下翻阅时按筛选后的首条可见记录恢复偏移。
+      const top = logScrollRef.current?.scrollTop ?? 0;
+      const row = filteredLogs[Math.floor(top / LOG_ROW_HEIGHT)];
+      logAnchor.current = top && row ? { id: row.id, offset: top % LOG_ROW_HEIGHT } : null;
+      if (firstPage && logAccountFilter !== "all" && !items.some((item) => logAccountId(item) === logAccountFilter)) {
+        setLogAccountFilter("all");
+      }
+      setLogs((previous) => {
+        if (!delta) return items;
+        const merged = items.concat(previous);
+        return requestLogLimit === "all" ? merged : merged.slice(0, requestLogLimit);
+      });
+    }
   );
-  const selectedLog = useMemo(
-    () => logs.find((item) => item.id === selectedLogId) || null,
-    [logs, selectedLogId]
-  );
+
+  useLayoutEffect(() => {
+    const anchor = logAnchor.current;
+    const table = logScrollRef.current;
+    logAnchor.current = null;
+    if (!anchor || !table) return;
+    const index = filteredLogs.findIndex((item) => item.id === anchor.id);
+    if (index >= 0) table.scrollTop = index * LOG_ROW_HEIGHT + anchor.offset;
+    setLogScrollTop(table.scrollTop);
+  }, [filteredLogs]);
 
   // 固定表头占用可见高度，滚动距离则直接对应数据行偏移。切回日志页时重新读取两者。
   useLayoutEffect(() => {
@@ -1506,15 +1537,15 @@ export function App() {
     [filteredLogs.length, logScrollTop, logViewportHeight]
   );
 
-  // 日志集合或筛选条件变化后回到顶部，避免旧滚动位置落到空白区域。
+  // 只有用户切换筛选或加载数量时才重置位置和详情。
   useEffect(() => {
     savedLogPosition.current = null;
     setLogScrollTop(0);
-    setSelectedLogId(null);
+    setSelectedLog(null);
     if (logScrollRef.current) {
       logScrollRef.current.scrollTop = 0;
     }
-  }, [logSearch, logAccountFilter, logStatusFilter, logs]);
+  }, [logSearch, logAccountFilter, logStatusFilter, requestLogLimit]);
 
   // 请求详情打开时支持 Escape 关闭，并在组件更新时清理监听。
   useEffect(() => {
@@ -1523,7 +1554,7 @@ export function App() {
     }
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setSelectedLogId(null);
+        setSelectedLog(null);
       }
     };
     window.addEventListener("keydown", closeOnEscape);
@@ -1543,16 +1574,6 @@ export function App() {
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [selectedQuotaDetails]);
-
-  // 切换加载数量时立即读取对应范围，全部模式仍由虚拟列表控制 DOM 数量。
-  const changeRequestLogLimit = useCallback(
-    (rawValue: string) => {
-      const nextLimit: number | "all" = rawValue === "all" ? "all" : Number(rawValue);
-      setRequestLogLimit(nextLimit);
-      void loadLogs(nextLimit);
-    },
-    [loadLogs]
-  );
 
   // 中文运行状态同时驱动左侧汇总和配置页明细，避免两处文案漂移。
   const runtimeStatus = useMemo(
@@ -1667,14 +1688,10 @@ export function App() {
           <button
             className={activeTab === "logs" ? "active" : ""}
             onClick={() => {
-              // 从统计页点击侧栏也视为返回，不重新加载并重置日志的滚动位置。
-              if (activeTab === "logs" && showStatistics) {
-                setShowStatistics(false);
-                return;
-              }
+              // 返回日志时由可见性轮询立即补齐离开期间的新增记录。
+              if (activeTab === "logs" && !showStatistics) logRefresh.refresh();
               setActiveTab("logs");
               setShowStatistics(false);
-              void loadLogs(requestLogLimit);
             }}
           >
             <Activity size={18} />
@@ -2023,11 +2040,15 @@ export function App() {
                   {formatCompactNumber(loadedLogSummary.totalTokens)} tokens
                 </p>
               </div>
-              <button className="secondary-button" onClick={() => void loadLogs(requestLogLimit)} disabled={isLoadingLogs}>
-                <RefreshCw size={16} />
-                {isLoadingLogs ? "加载中" : "刷新"}
-              </button>
+              <div className="request-refresh">
+                <span>每 10 秒刷新{logRefresh.updatedAt && ` · 更新于 ${formatLogTimestamp(logRefresh.updatedAt)}`}</span>
+                <button className="secondary-button" onClick={logRefresh.refresh} disabled={logRefresh.loading}>
+                  <RefreshCw size={16} />
+                  {logRefresh.loading ? "加载中" : "刷新"}
+                </button>
+              </div>
             </header>
+            {logRefresh.error && <div className="banner error" role="alert">{logRefresh.error}</div>}
             <div className="log-controls">
               <input
                 value={logSearch}
@@ -2037,9 +2058,15 @@ export function App() {
               <select
                 aria-label="日志账号筛选"
                 value={logAccountFilter}
-                onChange={(event) => setLogAccountFilter(event.target.value)}
+                onChange={(event) => {
+                  selectedAccountLabel.current = event.target.selectedOptions[0].text;
+                  setLogAccountFilter(event.target.value);
+                }}
               >
                 <option value="all">全部账号</option>
+                {logAccountFilter !== "all" && !logAccounts.some(({ id }) => id === logAccountFilter) && (
+                  <option value={logAccountFilter}>{selectedAccountLabel.current}（暂无记录）</option>
+                )}
                 {logAccounts.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
               </select>
               <select aria-label="日志状态筛选" value={logStatusFilter} onChange={(event) => setLogStatusFilter(event.target.value)}>
@@ -2052,7 +2079,7 @@ export function App() {
                 <select
                   aria-label="日志加载数量"
                   value={String(requestLogLimit)}
-                  onChange={(event) => changeRequestLogLimit(event.target.value)}
+                  onChange={(event) => setRequestLogLimit(event.target.value === "all" ? "all" : Number(event.target.value))}
                 >
                   <option value="100">100 条</option>
                   <option value="500">500 条</option>
@@ -2096,11 +2123,11 @@ export function App() {
                     >
                       <div
                         className="virtual-log-grid virtual-log-main"
-                        onClick={() => setSelectedLogId(item.id)}
+                        onClick={() => setSelectedLog(item)}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" || event.key === " ") {
                             event.preventDefault();
-                            setSelectedLogId(item.id);
+                            setSelectedLog(item);
                           }
                         }}
                         tabIndex={0}
@@ -2792,7 +2819,7 @@ export function App() {
           data-testid="request-log-drawer-backdrop"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
-              setSelectedLogId(null);
+              setSelectedLog(null);
             }
           }}
         >
@@ -2810,7 +2837,7 @@ export function App() {
               <button
                 aria-label="关闭请求详情"
                 className="icon-button"
-                onClick={() => setSelectedLogId(null)}
+                onClick={() => setSelectedLog(null)}
                 type="button"
               >
                 <X size={18} />

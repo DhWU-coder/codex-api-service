@@ -7,14 +7,24 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
 from .request_quota import RequestQuota
 from .usage_log import extract_usage
 
-# 逐个记录历史文件的大小和最后修改时间。
-HistorySignature = tuple[tuple[int, int] | None, ...]
+
+@dataclass(frozen=True)
+class _FileStamp:
+    """文件替换、截断或原地改写都需要使之前的游标失效。"""
+
+    inode: int
+    size: int
+    modified: int
+
+
+HistorySignature = tuple[_FileStamp | None, _FileStamp | None]
 
 
 @dataclass(frozen=True)
@@ -64,8 +74,18 @@ class RequestLogEntry:
         }
 
 
+@dataclass(frozen=True)
+class _History:
+    """同一版本只允许在倒序列表头部追加，轮询游标记录版本和已读条数。"""
+
+    signature: HistorySignature
+    version: str
+    entries: list[RequestLogEntry]
+    legacy_ids: frozenset[str]
+
+
 class RequestLogStore:
-    """内存环形请求日志，仅用于本地控制台观察最近请求。"""
+    """为控制台提供请求历史；未设置持久化路径时使用内存环形队列。"""
 
     def __init__(self, *, max_entries: int = 200, path: Path | None = None, usage_path: Path | None = None) -> None:
         """初始化固定容量日志队列。"""
@@ -73,9 +93,11 @@ class RequestLogStore:
         self.path = path
         self.usage_path = usage_path
         self._items: deque[RequestLogEntry] = deque(maxlen=max_entries)
-        # 统计线程与日志页共享只读历史，签名和数据始终成对发布。
-        self._history_cache: tuple[HistorySignature, list[RequestLogEntry]] | None = None
-        self._load_existing_items()
+        # 只在后台读取时合并新增行，模型请求完成时无需复制整份历史。
+        self._history_cache: _History | None = None
+        self._history_lock = Lock()
+        if self.path or self.usage_path:
+            self._history()
 
     def record(
         self,
@@ -120,65 +142,117 @@ class RequestLogStore:
             client_ip=client_ip,
             quota=quota,
         )
-        self._items.appendleft(entry)
-        self._append_persisted_entry(entry)
-        # 新记录已经落盘，下一次读取历史时需要重建缓存。
-        self._history_cache = None
+        if self.path:
+            self._append_persisted_entry(entry)
+        else:
+            self._items.appendleft(entry)
         return entry
 
     def list_recent(self, *, limit: int | str = 100) -> list[dict[str, Any]]:
         """按时间倒序返回最近请求。"""
-        # limit=all 用于本地看板全量统计，数据来自持久化 JSONL。
-        if isinstance(limit, str) and limit.lower() == "all":
-            return [item.to_dict() for item in self._all_entries()]
+        return self.page(limit=limit)["items"]
 
-        # 数字限制覆盖日志页预设档位；更大的历史读取使用显式 all。
+    def page(self, *, limit: int | str, cursor: str | None = None) -> dict[str, Any]:
+        """仅在加载范围和历史版本均匹配时返回增量，旧客户端默认读取完整范围。"""
+        history = self._history()
+        size = len(history.entries)
+        all_items = str(limit).lower() == "all"
         try:
-            safe_limit = max(1, min(int(limit), 5000))
+            count = size if all_items else max(1, min(int(limit), 5000))
         except (TypeError, ValueError):
-            safe_limit = 100
-        memory_items = list(self._items)
-        if safe_limit <= len(memory_items):
-            return [item.to_dict() for item in memory_items[:safe_limit]]
-        return [item.to_dict() for item in self._all_entries()[:safe_limit]]
+            count = 100
+        scope = "all" if all_items else str(count)
+        prefix = f"{history.version}:{scope}:"
+        previous = cursor[len(prefix):] if cursor and cursor.startswith(prefix) else ""
+        offset = int(previous) if previous.isdecimal() and len(previous) <= 18 else -1
+        delta = 0 <= offset <= size
+        length = min(count, size - offset) if delta else count
+        return {
+            "items": [entry.to_dict() for entry in history.entries[:length]],
+            "cursor": f"{prefix}{size}",
+            "delta": delta,
+        }
 
     def account_entries(self) -> list[RequestLogEntry]:
         """按新到旧读取有账号标识的完整历史，跳过无法归属的旧版用量记录。"""
-        return [entry for entry in self._all_entries() if entry.account_key]
+        return [entry for entry in self._history().entries if entry.account_key]
 
-    def _load_existing_items(self) -> None:
-        """从 JSONL 文件加载历史请求元数据。"""
-        loaded = self._all_entries()
+    def _history(self) -> _History:
+        """串行更新只读快照，避免日志列表与统计同时轮询时重复读盘。"""
+        with self._history_lock:
+            signature = self._persisted_signature()
+            if self.path is None:
+                items = list(self._items)
+                if signature[1]:
+                    ids = {entry.request_id for entry in items if entry.request_id}
+                    items.extend(_entries_from_usage_log(self.usage_path, existing_request_ids=ids))
+                    items.sort(key=lambda entry: entry.timestamp, reverse=True)
+                return _History(signature, uuid4().hex, items, frozenset())
+            cached = self._history_cache
+            if cached and signature == cached.signature:
+                return cached
+            added = self._new_entries(cached, signature) if cached else None
+            if cached and added is not None:
+                history = _History(signature, cached.version, added + cached.entries, cached.legacy_ids)
+            else:
+                loaded = self._read_persisted_entries()
+                loaded.sort(key=lambda entry: entry.timestamp, reverse=True)
+                legacy_ids = frozenset(e.request_id for e in loaded if e.path == "/usage/history" and e.request_id)
+                history = _History(signature, uuid4().hex, loaded, legacy_ids)
+            # 并发写入时不把跨越两次文件状态的结果当成下一轮增量起点。
+            if signature == self._persisted_signature():
+                self._history_cache = history
+            return history
 
-        if not loaded:
-            return
-
-        # 历史缓存按新到旧；反向插入 deque 后仍保持新记录在最前。
-        for entry in reversed(loaded[: self._items.maxlen]):
-            self._items.appendleft(entry)
-
-    def _all_entries(self) -> list[RequestLogEntry]:
-        """读取全部持久化请求日志，并按时间倒序返回。"""
-        signature = self._persisted_signature()
-        cached = self._history_cache
-        if cached is not None and signature == cached[0]:
-            return cached[1]
-
-        loaded = self._read_persisted_entries()
-        if not loaded:
-            return list(self._items)
-        loaded.sort(key=lambda entry: entry.timestamp, reverse=True)
-        self._history_cache = signature, loaded
-        return loaded
+    def _new_entries(self, cached: _History, signature: HistorySignature) -> list[RequestLogEntry] | None:
+        """只读取追加的两个文件尾部，独立导入的旧用量和乱序记录回退到全量合并。"""
+        added = []
+        for path, before, after in zip((self.path, self.usage_path), cached.signature, signature):
+            if before == after:
+                continue
+            if not path or not after or (before and (before.inode != after.inode or after.size <= before.size)):
+                return None
+            offset = before.size if before else 0
+            with path.open("rb") as file:
+                if offset:
+                    file.seek(offset - 1)
+                    if file.read(1) != b"\n":
+                        return None
+                tail = file.read(after.size - offset)
+            if not tail.endswith(b"\n"):
+                return None
+            request_ids = {entry.request_id for entry in added if entry.request_id}
+            for line in tail.splitlines():
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    return None
+                if not isinstance(item, dict):
+                    continue
+                if path == self.usage_path:
+                    # 服务同时写两份日志，同一请求的用量不能再生成一条历史记录。
+                    if item.get("request_id") not in request_ids:
+                        return None
+                else:
+                    entry = _entry_from_dict(item)
+                    if entry is not None:
+                        # 若先读到了配套用量而请求稍后才写入，重新合并以移除旧占位行。
+                        if entry.request_id in cached.legacy_ids:
+                            return None
+                        added.append(entry)
+        added.sort(key=lambda entry: entry.timestamp, reverse=True)
+        if cached.entries and added and added[-1].timestamp < cached.entries[0].timestamp:
+            return None
+        return added
 
     def _persisted_signature(self) -> HistorySignature:
         """用文件大小和纳秒修改时间判断历史缓存是否仍有效。"""
 
-        def file_signature(path: Path | None) -> tuple[int, int] | None:
+        def file_signature(path: Path | None) -> _FileStamp | None:
             if path is None or not path.exists():
                 return None
             stat = path.stat()
-            return stat.st_size, stat.st_mtime_ns
+            return _FileStamp(stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
         return file_signature(self.path), file_signature(self.usage_path)
 

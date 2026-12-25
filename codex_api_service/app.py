@@ -607,10 +607,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="OAuth account not found") from error
 
     @app.get("/admin/requests")
-    async def admin_requests(request: Request, limit: str = "100") -> dict[str, Any]:
-        """返回最近 API 请求元数据。"""
+    def admin_requests(request: Request, limit: str = "100", cursor: str | None = None) -> dict[str, Any]:
+        """在工作线程读取请求元数据，提供游标时优先返回新增记录。"""
         _require_local_auth(request, app_config)
-        return {"items": request_log.list_recent(limit=limit)}
+        return request_log.page(limit=limit, cursor=cursor)
 
     @app.get("/admin/requests/statistics")
     async def admin_request_statistics(request: Request) -> dict[str, Any]:
@@ -621,7 +621,7 @@ def create_app(
         return await asyncio.to_thread(request_statistics, request_log, accounts)
 
     @app.get("/admin/dashboard")
-    async def admin_dashboard(request: Request, range: str = "today", recent_days: int = 7) -> dict[str, Any]:
+    def admin_dashboard(request: Request, range: str = "today", recent_days: int = 7) -> dict[str, Any]:
         """按完整持久化历史返回轻量看板聚合结果。"""
         _require_local_auth(request, app_config)
         try:

@@ -274,7 +274,7 @@ describe("App theme mode", () => {
         if (url.startsWith("/admin/requests")) {
           const limit = new URL(url, "http://test").searchParams.get("limit") || "1000";
           const items = limit === "all" ? requestLogsResponse : requestLogsResponse.slice(0, Number(limit));
-          return new Response(JSON.stringify({ items }), { status: 200 });
+          return new Response(JSON.stringify({ items, cursor: "logs:1", delta: false }), { status: 200 });
         }
         if (url === "/admin/health") {
           if (!healthEndpointAvailable) {
@@ -353,6 +353,8 @@ describe("App theme mode", () => {
   afterEach(() => {
     // 清理 DOM 和 Vitest stub，保证后续测试不继承主题或 fetch。
     cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -1522,7 +1524,10 @@ describe("App theme mode", () => {
     expect(screen.getByDisplayValue("responses")).toBeTruthy();
     expect(screen.getByRole("table").scrollTop).toBe(144);
     expect(screen.getByRole("table").scrollLeft).toBe(90);
-    expect(capturedRequests.filter((r) => r.url.startsWith("/admin/requests?"))).toHaveLength(1);
+    // 返回时基于原游标立即补齐新增行，保留阅读位置。
+    expect(capturedRequests.filter((r) => r.url.startsWith("/admin/requests?")).map((r) => r.url)).toEqual([
+      "/admin/requests?limit=1000", "/admin/requests?limit=1000&cursor=logs%3A1"
+    ]);
   });
 
   it("自定义日期只筛选相交周期，刷新保留账号，缺少边界时提示而不补零", async () => {
@@ -1549,7 +1554,113 @@ describe("App theme mode", () => {
     expect(screen.queryByLabelText("Weekly 周期图")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "请求日志" }));
     expect(screen.getByRole("table")).toBeTruthy();
-    expect(capturedRequests.filter((r) => r.url.startsWith("/admin/requests?"))).toHaveLength(1);
+    expect(capturedRequests.filter((r) => r.url.startsWith("/admin/requests?"))).toHaveLength(2);
+  });
+
+  it("日志每十秒合并增量，保留筛选、阅读位置和已打开的详情", async () => {
+    const owner = requestLogItems[1];
+    requestLogsResponse = Array.from({ length: 40 }, (_, n) => ({ ...owner, id: String(n), path: `/log/${n}` }));
+    render(<App />);
+    await screen.findByRole("button", { name: "请求日志" });
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "请求日志" })));
+    const table = screen.getByRole("table");
+    fireEvent.change(screen.getByLabelText("日志账号筛选"), { target: { value: "key:account-a" } });
+    fireEvent.scroll(table, { target: { scrollTop: 151, scrollLeft: 99 } });
+    fireEvent.click(within(table).getByText("/log/3"));
+    const fetch = vi.mocked(globalThis.fetch);
+    // 新增两条，只有一条匹配筛选，向下补偿一行并保留行内偏移。
+    fetch.mockResolvedValueOnce(Response.json({
+      delta: true, cursor: "next", items: [
+        { ...owner, id: "new", path: "/new" },
+        { ...owner, id: "other", path: "/other", account_key: "account-b" }
+      ]
+    }));
+    await act(() => vi.advanceTimersByTimeAsync(9999));
+    expect(within(table).queryByText("/new")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(within(table).getByText("/new")).toBeTruthy();
+    expect(within(table).queryByText("/other")).toBeNull();
+    expect(table.scrollTop).toBe(199);
+    expect(table.scrollLeft).toBe(99);
+    expect(screen.getByRole("dialog", { name: "请求详情" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    const updated = screen.getByText(/每 10 秒刷新/).textContent;
+    fetch.mockRejectedValueOnce(new Error("暂时断开"));
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    expect(screen.getByRole("alert").textContent).toContain("暂时断开");
+    expect(screen.getByText(/每 10 秒刷新/).textContent).toBe(updated);
+    expect(within(table).getByText("/new")).toBeTruthy();
+    fireEvent.scroll(table, { target: { scrollTop: 0 } });
+    fetch.mockResolvedValueOnce(Response.json({
+      delta: true, cursor: "last", items: [{ ...owner, id: "latest", path: "/latest" }]
+    }));
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe("/admin/requests?limit=1000&cursor=next");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(within(table).getByText("/latest")).toBeTruthy();
+    expect(table.scrollTop).toBe(0);
+  });
+
+  it("慢轮询不重叠，切换加载范围会取消旧请求并忽略迟到结果", async () => {
+    render(<App />);
+    await screen.findByRole("button", { name: "请求日志" });
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "请求日志" })));
+    const fetch = vi.mocked(globalThis.fetch);
+    let finish!: (response: Response) => void;
+    fetch.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const calls = fetch.mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(30000));
+    expect(fetch.mock.calls.length).toBe(calls + 1);
+    const pending = fetch.mock.calls.at(-1)?.[1]?.signal;
+    expect(pending?.aborted).toBe(false);
+    requestLogsResponse = [{ ...requestLogItems[1], path: "/new-range" }];
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("日志加载数量"), { target: { value: "500" } });
+    });
+    expect(pending?.aborted).toBe(true);
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe("/admin/requests?limit=500");
+    // 模拟不理会取消信号的旧响应，不能写回筛选前的数据。
+    await act(async () => finish(Response.json({ items: requestLogItems })));
+    expect(screen.getByText("/new-range")).toBeTruthy();
+  });
+
+  it("统计每三十秒刷新，标签隐藏和离开页面时停止，恢复后立即更新", async () => {
+    // 仅替换时钟和文档可见性，不触发真实网络访问。
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    await screen.findByRole("option", { name: "owner@example.com" });
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "请求统计" })));
+    const account = screen.getByLabelText("统计账号") as HTMLSelectElement;
+    fireEvent.change(account, { target: { value: "account-a" } });
+    fireEvent.change(screen.getByLabelText("图表日期范围"), { target: { value: "all" } });
+    fireEvent.click(screen.getByRole("button", { name: "额度消耗" }));
+    const counts = () => capturedRequests.filter((r) => r.url === "/admin/requests/statistics").length;
+    await act(() => vi.advanceTimersByTimeAsync(29999));
+    expect(counts()).toBe(1);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(counts()).toBe(2);
+    expect(account.value).toBe("account-a");
+    expect(screen.getByDisplayValue("全部周期")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "额度消耗" }).getAttribute("aria-pressed")).toBe("true");
+    expect(capturedRequests.filter((r) => r.url.includes("requests?"))).toHaveLength(1);
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    await act(() => vi.advanceTimersByTimeAsync(60000));
+    expect(counts()).toBe(2);
+    hidden.mockReturnValue(false);
+    await act(async () => { fireEvent(document, new Event("visibilitychange")); });
+    expect(counts()).toBe(3);
+    vi.mocked(globalThis.fetch).mockRejectedValueOnce(new Error("统计读取失败"));
+    await act(() => vi.advanceTimersByTimeAsync(30000));
+    expect(screen.getByRole("alert").textContent).toBe("统计读取失败");
+    expect(screen.getByLabelText("5h 周期图")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "聊天" }));
+    await act(() => vi.advanceTimersByTimeAsync(60000));
+    expect(counts()).toBe(3);
   });
 
   it("组合筛选账号、状态和关键字，同步统计及滚动位置", async () => {

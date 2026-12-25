@@ -277,16 +277,19 @@ export async function cancelOAuthLogin(apiKey: string, sessionId: string): Promi
   return (await response.json()) as OAuthLoginSession;
 }
 
-// 读取 API 请求日志；limit=all 时用于本地看板全量统计。
-export async function fetchRequestLogs(apiKey: string, limit: number | "all" = 100): Promise<RequestLogItem[]> {
-  const response = await fetch(`/admin/requests?limit=${encodeURIComponent(String(limit))}`, {
-    headers: buildAuthHeaders(apiKey)
+// 初次读取整个范围，之后按服务端游标接收新增行。旧服务未提供游标时仍兼容全量结果。
+export async function fetchRequestLogs(
+  apiKey: string, limit: number | "all", signal: AbortSignal, cursor?: string
+): Promise<{ items: RequestLogItem[]; cursor?: string; delta?: boolean }> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor) params.set("cursor", cursor);
+  const response = await fetch(`/admin/requests?${params}`, {
+    headers: buildAuthHeaders(apiKey), signal
   });
   if (!response.ok) {
     throw new Error(`请求日志读取失败：${await responseErrorMessage(response)}`);
   }
-  const body = (await response.json()) as { items: RequestLogItem[] };
-  return body.items;
+  return response.json();
 }
 
 // 统计使用完整历史，独立于日志页的筛选和加载条数。

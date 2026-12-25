@@ -194,6 +194,7 @@ The console includes three pages:
 - Chat: stream chat directly through `/v1/chat/completions`.
 - Request logs: inspect recent endpoints, models, status codes, latency, and token usage, with filtering and expandable details.
 - Open **请求统计** beside the request log title to chart tokens, quota usage, and requests by account. Each bar covers one 5-hour (when available) or weekly reset cycle. The charts use the full log history and keep each cycle intact when filtering by date. Service estimates cover only successful requests with recorded estimates. The change between the first and last account readings can include other clients.
+- The log checks for new requests every 10 seconds and statistics refresh every 30 seconds. Updates pause when the view is hidden and resume immediately when you return. A failed refresh keeps the last successful result and timestamp visible.
 - Configuration: edit the default model, usage logging, authentication paths, and API key.
 - Model configuration: set the default reasoning effort and fast mode for every real model in the dynamic Codex CLI catalog.
 - Status strip: show OAuth, Fast, usage logging, and Codex CLI version status.

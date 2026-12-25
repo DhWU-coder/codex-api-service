@@ -1,10 +1,11 @@
 import { ArrowLeft, RefreshCw } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { fetchRequestStatistics } from "./api";
 import { formatCompactNumber, formatNumber } from "./dashboard";
 import { formatLogTimestamp } from "./requestLogs";
 import { percent } from "./RequestQuota";
+import { useVisibleRefresh } from "./useVisibleRefresh";
 import type { RequestCycle, RequestStatistics } from "./types";
 import "./requestStatistics.css";
 
@@ -113,6 +114,7 @@ function CycleChart({ label, cycles, metric, now, period }: ChartProps) {
   const [selected, setSelected] = useState<number>();
   const [hovered, setHovered] = useState<number>();
   const scroll = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
   const active = rows.find((row) => row.start_at === (hovered ?? selected)) ?? rows.at(-1);
   const quota = metric === "额度消耗";
   const values = rows.map((row) => barValues(row, metric));
@@ -122,8 +124,8 @@ function CycleChart({ label, cycles, metric, now, period }: ChartProps) {
   const ceiling = quota ? maximum || 100 : Math.max(2, Math.ceil(maximum / 2) * 2);
 
   useLayoutEffect(() => {
-    // 周期多时保留固定的最小柱宽，默认让最新一轮可见。
-    if (scroll.current) scroll.current.scrollLeft = scroll.current.scrollWidth;
+    // 翻阅旧周期时保留位置，仅已停在最右侧的图表自动跟随新周期。
+    if (scroll.current && followLatest.current) scroll.current.scrollLeft = scroll.current.scrollWidth;
   }, [rows.at(-1)?.end_at, rows.length]);
 
   const valueLabel = (value: number | null) =>
@@ -141,7 +143,10 @@ function CycleChart({ label, cycles, metric, now, period }: ChartProps) {
           <div className="cycle-scale" aria-hidden="true">
             {[ceiling, ceiling / 2, 0].map((n) => <span key={n}>{valueLabel(n)}</span>)}
           </div>
-          <div className="cycle-scroll" ref={scroll} onMouseLeave={() => setHovered(undefined)}>
+          <div className="cycle-scroll" ref={scroll} onMouseLeave={() => setHovered(undefined)}
+            onScroll={({ currentTarget }) => {
+              followLatest.current = currentTarget.scrollWidth - currentTarget.clientWidth - currentTarget.scrollLeft <= 1;
+            }}>
             <div className="cycle-bars">
               {rows.map((row, index) => {
                 const current = isCurrent(row, now);
@@ -179,38 +184,23 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
   apiKey: string; initialAccount: string; onBack: () => void;
 }) {
   const [data, setData] = useState<RequestStatistics>();
-  const [refresh, setRefresh] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
   const [key, setKey] = useState(initialAccount.startsWith("key:") ? initialAccount.slice(4) : "");
   const [metric, setMetric] = useState<Metric>("Tokens");
   const [range, setRange] = useState("7");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
 
-  useEffect(() => {
-    // 切回日志或更换密钥后丢弃旧响应，避免覆盖新选择。
-    const controller = new AbortController();
-    setLoading(true);
-    setError("");
-    fetchRequestStatistics(apiKey, controller.signal).then((snapshot) => {
-      if (controller.signal.aborted) return;
-      setData(snapshot);
-      setKey((previous) => {
-        if (snapshot.accounts.some((a) => a.key === previous)) return previous;
-        if (initialAccount !== "all") return "";
-        return snapshot.accounts.find((a) => a.cycles.length)?.key ?? snapshot.accounts[0]?.key ?? "";
-      });
-    }).catch((cause) => {
-      if (!controller.signal.aborted) {
-        setData(undefined);
-        setError(cause instanceof Error ? cause.message : "请求统计读取失败");
-      }
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
+  // 仅密钥变化时清空旧账号数据，普通刷新不重置用户选择。
+  useEffect(() => setData(undefined), [apiKey]);
+  const load = useCallback((signal: AbortSignal) => fetchRequestStatistics(apiKey, signal), [apiKey]);
+  const { loading, error, refresh } = useVisibleRefresh(true, 30_000, load, (snapshot) => {
+    setData(snapshot);
+    setKey((previous) => {
+      if (snapshot.accounts.some((a) => a.key === previous)) return previous;
+      if (initialAccount !== "all") return "";
+      return snapshot.accounts.find((a) => a.cycles.length)?.key ?? snapshot.accounts[0]?.key ?? "";
     });
-    return () => controller.abort();
-  }, [apiKey, initialAccount, refresh]);
+  });
 
   const account = data?.accounts.find((a) => a.key === key);
   const now = data?.as_of ?? 0;
@@ -228,11 +218,14 @@ export function RequestStatisticsPage({ apiKey, initialAccount, onBack }: {
             <h2>请求统计</h2>
             <button className="secondary-button" onClick={onBack}><ArrowLeft size={15} /> 返回请求日志</button>
           </div>
-          <p>每个额度周期独立统计 · {data ? `更新于 ${stamp(now)}` : "按账号查看"}</p>
+          <p>每个额度周期独立统计 · 按账号查看</p>
         </div>
-        <button className="secondary-button" onClick={() => setRefresh(refresh + 1)} disabled={loading}>
-          <RefreshCw size={16} />{loading ? "加载中" : "刷新"}
-        </button>
+        <div className="request-refresh">
+          <span>每 30 秒刷新{data && ` · 更新于 ${stamp(now)}`}</span>
+          <button className="secondary-button" onClick={refresh} disabled={loading}>
+            <RefreshCw size={16} />{loading ? "加载中" : "刷新"}
+          </button>
+        </div>
       </header>
       <div className="statistics-body">
         {error && <div className="banner error" role="alert">{error}</div>}

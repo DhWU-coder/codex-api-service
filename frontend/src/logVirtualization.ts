@@ -17,10 +17,13 @@ export type VirtualLogWindowOptions = {
   overscan?: number;
 };
 
+// 自动刷新和虚拟窗口共用固定行高，以便新增多行后仍对齐原来的可见记录。
+export const LOG_ROW_HEIGHT = 48;
+
 // 计算固定行高日志列表的可见窗口；详情抽屉不参与列表几何尺寸。
 export function calculateVirtualLogWindow(options: VirtualLogWindowOptions): VirtualLogWindow {
   const itemCount = Math.max(0, Math.floor(options.itemCount));
-  const rowHeight = options.rowHeight || 48;
+  const rowHeight = options.rowHeight || LOG_ROW_HEIGHT;
   const viewportHeight = options.viewportHeight || 560;
   const overscan = options.overscan ?? 8;
 
