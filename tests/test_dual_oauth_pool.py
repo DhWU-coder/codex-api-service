@@ -18,6 +18,7 @@ from codex_api_service.config import AppConfig, AuthConfig
 from codex_api_service.model_catalog import ModelCatalogEntry
 from codex_api_service.oauth_pool import OAuthAccountPool
 from codex_api_service.oauth_scheduler import BoundAccountUnavailable, NoAvailableOAuthAccounts
+from codex_api_service.response_bindings import reasoning_keys
 
 
 @pytest.fixture(autouse=True)
@@ -55,10 +56,10 @@ def mock_upstream(monkeypatch: pytest.MonkeyPatch, handler: Callable) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("binding", ["none", "previous", "reasoning"])
 @pytest.mark.parametrize("status", [401, 403])
 async def test_request_retries_backup_within_same_account(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool, bound: bool, status: int,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool, binding: str, status: int,
 ) -> None:
     """验证普通请求和绑定链均先在原账号内部切换授权。"""
     pool, key = await dual_pool(tmp_path)
@@ -74,9 +75,13 @@ async def test_request_retries_backup_within_same_account(
 
     mock_upstream(monkeypatch, handler)
     payload: dict[str, Any] = {"model": "test", "input": "hello"}
-    if bound:
+    if binding == "previous":
         pool.bindings.bind("resp_previous", key)
         payload["previous_response_id"] = "resp_previous"
+    elif binding == "reasoning":
+        # 仅带推理项也应允许在同一账号内切换授权。
+        payload["input"] = [{"type": "reasoning", "id": "rs_previous", "encrypted_content": "opaque"}]
+        pool.bindings.bind("resp_previous", key, item_keys=reasoning_keys(payload["input"]))
     try:
         if stream:
             events = [event async for event in pool.stream_response(payload)]

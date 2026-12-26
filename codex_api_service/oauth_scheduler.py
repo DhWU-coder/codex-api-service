@@ -229,7 +229,7 @@ class OAuthScheduler:
             account = self._accounts.get(bound_account_key)
             if account is None or not account.available:
                 raise BoundAccountUnavailable(
-                    "previous_response_id 所属 OAuth 账户当前不可用，请重新登录该账号或不带 previous_response_id 发起新会话"
+                    "原会话的 OAuth 账号当前不可用，请恢复该账号后重试或发起新会话"
                 )
         eligible = [
             item

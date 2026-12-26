@@ -31,7 +31,7 @@ from .oauth_scheduler import (
 )
 from .oauth_sync import OAuthSyncService
 from .request_quota import QuotaHistory, RequestQuota
-from .response_bindings import ResponseBindingStore
+from .response_bindings import ResponseBindingStore, reasoning_keys
 from .usage_log import extract_usage
 
 ACCOUNT_REFRESH_TIMEOUT_SECONDS = 30.0
@@ -375,12 +375,16 @@ class OAuthAccountPool:
             runtime = self.runtimes[lease.account_key]
             self._set_request_account(runtime.record)
             emitted = False
+            # 部分上游在完成事件中省略 output。按本次尝试收集摘要，断流或失败时直接丢弃。
+            item_keys: set[str] = set()
             try:
                 async for event in self._stream_with_authorizations(runtime, upstream_payload):
                     emitted = True
+                    if event.get("type") in ("response.output_item.added", "response.output_item.done"):
+                        item_keys.update(reasoning_keys([event.get("item")]))
                     response = event.get("response")
                     if event.get("type") == "response.completed" and isinstance(response, dict):
-                        self._remember_response(response, runtime, upstream_payload)
+                        self._remember_response(response, runtime, upstream_payload, item_keys=item_keys)
                     yield event
                 return
             except (ModelNotSupported, ModelCatalogUnavailable) as error:
@@ -825,7 +829,7 @@ class OAuthAccountPool:
     @staticmethod
     def _bound_auth_error() -> BoundAccountUnavailable:
         """绑定会话认证失败时明确报错，禁止切换到其他账号继续上下文。"""
-        return BoundAccountUnavailable("previous_response_id 所属 OAuth 账户需要重新登录，请重新登录该账号或不带 previous_response_id 发起新会话")
+        return BoundAccountUnavailable("原会话的 OAuth 账号认证失效，请重新登录该账号或发起新会话")
 
     async def _handle_switchable_error(self, runtime: AccountRuntime, error: CodexHTTPStatusError) -> None:
         """处理认证或额度错误，并让普通请求切换其他账号。"""
@@ -890,15 +894,23 @@ class OAuthAccountPool:
         return candidates
 
     def _bound_account(self, payload: dict[str, Any]) -> str | None:
+        """同一会话内的已知推理项和显式响应链必须指向同一个账号。"""
+        keys = reasoning_keys(payload.get("input"), include_references=True)
+        accounts = self.bindings.lookup_reasoning(keys)
         previous = payload.get("previous_response_id")
-        if not isinstance(previous, str) or not previous:
-            return None
-        bound = self.bindings.lookup(previous)
-        if bound is None:
+        if isinstance(previous, str) and previous:
+            bound = self.bindings.lookup(previous)
+            if bound is None:
+                raise BoundAccountUnavailable("previous_response_id 的账号绑定不存在或已过期，请发起新会话")
+            accounts.add(bound)
+        if len(accounts) > 1:
             raise BoundAccountUnavailable(
-                "previous_response_id 所属 OAuth 账户已停用，请不带 previous_response_id 发起新会话"
+                "会话中混用了不同 OAuth 账号的历史记录，请只保留原账号的上下文或发起新会话"
             )
-        return bound
+        if keys and not accounts:
+            # 无法从密文本身恢复来源，禁止随机选一个账号尝试。
+            raise BoundAccountUnavailable("推理项的账号绑定不存在或已过期，请使用原会话的 previous_response_id 或发起新会话")
+        return next(iter(accounts), None)
 
     @staticmethod
     def _upstream_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -934,11 +946,17 @@ class OAuthAccountPool:
 
     def _remember_response(
         self, response: dict[str, Any], runtime: AccountRuntime, payload: dict[str, Any],
+        *, item_keys: set[str] | None = None,
     ) -> None:
-        """响应完成后才有真实 Tokens，估算只写到当前日志，绝不返回到模型响应。"""
+        """只绑定上游完成的输出，额度估算仅写入当前请求日志。"""
         response_id = response.get("id")
-        if isinstance(response_id, str) and response_id:
-            self.bindings.bind(response_id, runtime.record.key)
+        if response.get("status") in (None, "completed"):
+            keys = reasoning_keys(response.get("output"))
+            if item_keys:
+                keys.update(item_keys)
+            self.bindings.bind(
+                response_id if isinstance(response_id, str) else None, runtime.record.key, item_keys=keys,
+            )
         metadata = self._request_account.get() or {}
         quota = metadata.get("quota")
         model = payload.get("model")

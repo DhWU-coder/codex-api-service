@@ -439,7 +439,8 @@ def _codex_error_from_payload(
 
 def _status_code_for_error(error_type: str | None, error_code: str | None) -> int:
     """把 OpenAI 错误类型或错误码映射成兼容 HTTP 状态。"""
-    if error_code == "model_not_found":
+    # 推理内容校验失败也属于请求错误，缺少类型的 SSE 错误不能当作临时网关故障重试。
+    if error_code in {"model_not_found", "invalid_encrypted_content"}:
         return 400
     if error_type == "service_unavailable_error" or error_code == "server_is_overloaded":
         return 503
@@ -495,5 +496,8 @@ def _body_snippet(body: str, limit: int = 500) -> str:
 def _is_retryable_error(error: Exception) -> bool:
     """判断错误是否适合自动重试。"""
     if isinstance(error, CodexHTTPStatusError):
-        return error.error_code != "model_not_found" and error.status_code in RETRYABLE_HTTP_STATUS
+        return (
+            error.error_code not in {"model_not_found", "invalid_encrypted_content"}
+            and error.status_code in RETRYABLE_HTTP_STATUS
+        )
     return isinstance(error, (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError))

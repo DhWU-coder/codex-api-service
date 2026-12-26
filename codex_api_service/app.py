@@ -763,7 +763,7 @@ def _responses_body_to_codex_payload(body: dict[str, Any], config: AppConfig, mo
     if isinstance(body.get("instructions"), str):
         payload["instructions"] = body["instructions"]
     if isinstance(body.get("previous_response_id"), str) and body["previous_response_id"]:
-        # 响应链标识既用于账号粘性，也必须继续传给 Codex backend 恢复上下文。
+        # 仅交给本地账号池核对推理项归属，账号池在转发上游之前移除此字段。
         payload["previous_response_id"] = body["previous_response_id"]
     return payload
 
@@ -1208,6 +1208,9 @@ def _openai_error_type(status_code: int) -> str:
 def _friendly_error_message(error: Exception) -> str:
     """把上游异常转换成前端可展示的短错误。"""
     if isinstance(error, CodexHTTPStatusError):
+        if error.error_code == "invalid_encrypted_content":
+            # 上游可能在原始消息中回显推理项 ID。保留错误码，避免写入请求日志。
+            return "上游无法验证加密推理内容，请使用原会话完整的推理项重试，或发起新会话"
         if isinstance(error.error_message, str) and error.error_message.strip():
             return error.error_message.strip()
         try:

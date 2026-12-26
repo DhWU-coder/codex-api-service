@@ -49,12 +49,24 @@ codex
 Accounts with missing credentials or authentication failures are marked as requiring login and
 excluded from rotation without changing their enabled setting. Sign in again from the console
 to restore them with new, unexpired credentials; requests never start an interactive login flow.
-Ordinary requests can try another account before any streaming event has been sent. Requests
-bound by `previous_response_id` stay on their original account and return 409 if authentication fails.
+Ordinary requests can try another account before any streaming event has been sent.
 If no accounts are available, the service returns 503 with code `oauth_accounts_unavailable`
 (an error event for an already-started SSE stream). Temporary quota-read failures do not invalidate
 authentication, and stale quota results, restarts, or re-importing rejected credentials do not
 restore an invalid account. Rejection records contain token fingerprints only, not raw tokens.
+
+For `/v1/responses`, the service uses `previous_response_id`, a replayed reasoning item ID
+(`rs_…`), or a hash of its `encrypted_content` to select the original OAuth account.
+Streaming and non-streaming responses register bindings on completion. The local binding
+database keeps hashes, account keys and expiry times for 30 days across restarts. Send
+the full context with each request. The service forwards reasoning items unchanged and
+uses `previous_response_id` only for local routing.
+
+Conflicting accounts, an unresolved binding or an unavailable original account produce a
+409 error (an SSE error event for streams). The request never moves to another account.
+For reasoning items from before the upgrade, supply a valid original `previous_response_id`
+or start a new conversation. If the original account still returns `invalid_encrypted_content`,
+check that the client sent the complete reasoning item.
 
 ## Configuration
 
