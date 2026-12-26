@@ -96,6 +96,17 @@ type ThemeMode = "light" | "dark";
 // 主题选择保存在本地浏览器，刷新后保持用户偏好。
 const THEME_STORAGE_KEY = "codex-console-theme";
 
+// 复用当前登录账号的名称和键尾区分同名账号，不从历史恢复已删除账号的名称。
+function formatAccountSwitch(item: RequestLogItem, accounts: LogAccount[]): string {
+  if (!item.switched_from || !item.account_key || !item.switch_reason) return "";
+  const label = (key: string) => {
+    const account = accounts.find((row) => row.key === key);
+    return account ? `${account.alias || "账号"} …${key.slice(-6)}` : "未登录账号";
+  };
+  const windowName = item.switch_reason === "quota" ? "" : item.switch_reason + " ";
+  return `${label(item.switched_from)} → ${label(item.account_key)} · ${windowName}额度耗尽`;
+}
+
 // 回环地址保留原始值，同时明确告诉用户该请求来自本机。
 function formatClientIp(clientIp: string | null | undefined): string {
   const normalized = clientIp?.trim();
@@ -1453,13 +1464,14 @@ export function App() {
         (logStatusFilter === "failed" && item.status_code >= 400);
       if (!statusMatches) return false;
       if (!query) return true;
-      const queryText = [item.path, item.model, item.status_code, item.request_id, item.error, item.account_alias]
+      const switchText = item.switched_from ? "自动换号 " + formatAccountSwitch(item, logAccounts) : "";
+      const queryText = [item.path, item.model, item.status_code, item.request_id, item.error, item.account_alias, switchText]
         .filter((value) => value !== null && value !== undefined)
         .join(" ")
         .toLowerCase();
       return queryText.includes(query);
     });
-  }, [logSearch, logAccountFilter, logStatusFilter, logs]);
+  }, [logSearch, logAccountFilter, logStatusFilter, logs, logAccounts]);
 
   // 日志页只需要三个数字，增量到达时无需再构造整套看板图表。
   const loadedLogSummary = useMemo(() => {
@@ -2111,6 +2123,7 @@ export function App() {
                 {virtualLogWindow.items.map((virtualItem) => {
                   const item = filteredLogs[virtualItem.index];
                   const isSelected = selectedLogId === item.id;
+                  const switchText = formatAccountSwitch(item, logAccounts);
                   return (
                     <div
                       className={`virtual-log-item${isSelected ? " selected" : ""}`}
@@ -2130,7 +2143,10 @@ export function App() {
                         tabIndex={0}
                       >
                         <div role="cell" className="log-timestamp">{formatLogTimestamp(item.timestamp)}</div>
-                        <div role="cell" className="log-text" title={item.path}>{item.path}</div>
+                        <div role="cell" className="log-text" title={switchText || item.path}>
+                          {item.path}
+                          {switchText && <span className="log-switch" aria-label={switchText}>换号</span>}
+                        </div>
                         <div role="cell" className="log-text" title={item.model || undefined}>{item.model || "-"}</div>
                         <div role="cell">
                           <span className={item.status_code < 400 ? "status-ok" : "status-fail"}>
@@ -2901,6 +2917,11 @@ export function App() {
                   <div><span>状态码</span><strong>{selectedLog.status_code}</strong></div>
                   <div><span>耗时</span><strong>{selectedLog.duration_ms}ms</strong></div>
                   <div><span>账户</span><strong>{selectedLog.account_alias || "未记录"}</strong></div>
+                  {selectedLog.switched_from && (
+                    <div className="request-detail-wide">
+                      <span>自动换号</span><strong>{formatAccountSwitch(selectedLog, logAccounts)}</strong>
+                    </div>
+                  )}
                   <div className="request-detail-wide"><span>Request ID</span><strong>{selectedLog.request_id || "-"}</strong></div>
                 </div>
               </section>

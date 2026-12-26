@@ -1129,6 +1129,10 @@ def _request_account_log_fields(client: Any) -> dict[str, str | RequestQuota]:
         value = metadata.get(field_name)
         if isinstance(value, str) and value.strip():
             safe_fields[field_name] = value.strip()
+    # 只接受账号池成功接续后写入的结构化信息，不记录历史消息或上游错误正文。
+    source, reason = metadata.get("switched_from"), metadata.get("switch_reason")
+    if "account_key" in safe_fields and isinstance(source, str) and source and reason in ("5h", "Weekly", "quota"):
+        safe_fields.update(switched_from=source, switch_reason=reason)
     # 仅接受账号池构造的结构化快照，拒绝任意外部字典或原始响应头。
     if "account_key" in safe_fields and isinstance(metadata.get("quota"), RequestQuota):
         safe_fields["quota"] = metadata["quota"]

@@ -81,3 +81,49 @@ def test_reasoning_keys_are_scoped_and_batched(tmp_path: Path) -> None:
         assert store.lookup_reasoning(keys | other) == {"a", "b"}
     finally:
         store.close()
+
+
+def test_continuation_route_links_identifiers_across_restarts_and_expires(tmp_path: Path) -> None:
+    """回放时先只带 ID，再只带密文或响应 ID，跨重启也应命中同一条接续记录。"""
+    path = tmp_path / "state.sqlite3"
+    now = [100.0]
+    item = {"type": "reasoning", "id": "rs_first_private", "encrypted_content": "opaque_private"}
+    by_id = reasoning_keys([{"type": "reasoning", "id": item["id"]}])
+    by_content = reasoning_keys([{"type": "reasoning", "encrypted_content": item["encrypted_content"]}])
+    store = ResponseBindingStore(path, ttl_seconds=30, clock=lambda: now[0])
+    store.bind("resp_a", "a", item_keys=reasoning_keys([item]))
+    store.bind("resp_b", "b", context=store.resolve(None, by_id))
+    store.close()
+
+    reopened = ResponseBindingStore(path, ttl_seconds=30, clock=lambda: now[0])
+    try:
+        assert reopened.resolve("resp_a", set()).account_key == "b"
+        assert reopened.resolve(None, by_content).account_key == "b"
+        assert reopened.resolve("resp_b", by_content | by_id).account_key == "b"
+        assert reopened.lookup("resp_a") == "a"
+        reopened.bind("resp_c", "c", context=reopened.resolve("resp_b", set()))
+        assert reopened.resolve(None, by_id).account_key == "c"
+        now[0] = 130
+        assert reopened.cleanup() == 8
+        assert not reopened.lookup_reasoning(by_id | by_content)
+    finally:
+        reopened.close()
+    assert all(value not in path.read_bytes() for value in (b"rs_first_private", b"opaque_private", b"resp_a"))
+
+
+def test_binding_schema_upgrades_existing_records(tmp_path: Path) -> None:
+    """旧表没有输出分组信息时仍能安全查找和接续，迁移可重复执行。"""
+    path = tmp_path / "state.sqlite3"
+    keys = reasoning_keys([{"type": "reasoning", "id": "rs_legacy"}])
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE reasoning_bindings (item_hash TEXT NOT NULL, account_key TEXT NOT NULL, "
+                   "expires_at REAL NOT NULL, PRIMARY KEY (item_hash, account_key)) WITHOUT ROWID")
+        db.execute("INSERT INTO reasoning_bindings VALUES (?, 'a', 500)", (next(iter(keys)),))
+    db.close()
+    store = ResponseBindingStore(path, clock=lambda: 100)
+    try:
+        assert store.lookup_reasoning(keys) == {"a"}
+        store.bind("resp_migrated", "b", context=store.resolve(None, keys))
+        assert store.resolve(None, keys).account_key == "b"
+    finally:
+        store.close()

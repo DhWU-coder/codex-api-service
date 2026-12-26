@@ -49,6 +49,9 @@ class RequestLogEntry:
     service_tier: str | None = None
     account_key: str | None = None
     account_alias: str | None = None
+    # 只在接续成功时记录来源键与耗尽窗口，实际用量仍归最终执行账号。
+    switched_from: str | None = None
+    switch_reason: str | None = None
     client_ip: str | None = None
     quota: RequestQuota | None = None
 
@@ -71,6 +74,8 @@ class RequestLogEntry:
             "service_tier": self.service_tier,
             "account_key": self.account_key,
             "account_alias": self.account_alias,
+            **({"switched_from": self.switched_from, "switch_reason": self.switch_reason}
+               if self.switched_from and self.switch_reason else {}),
             "client_ip": self.client_ip,
             "quota": self.quota.model_dump(mode="json") if self.quota else None,
         }
@@ -118,6 +123,8 @@ class RequestLogStore:
         service_tier: str | None = None,
         account_key: str | None = None,
         account_alias: str | None = None,
+        switched_from: str | None = None,
+        switch_reason: str | None = None,
         client_ip: str | None = None,
         quota: RequestQuota | None = None,
     ) -> RequestLogEntry:
@@ -141,6 +148,8 @@ class RequestLogStore:
             service_tier=service_tier,
             account_key=account_key,
             account_alias=account_alias,
+            switched_from=switched_from,
+            switch_reason=switch_reason,
             client_ip=client_ip,
             quota=quota,
         )
@@ -327,6 +336,8 @@ def _entry_from_dict(item: dict[str, Any]) -> RequestLogEntry | None:
             service_tier=item["service_tier"] if isinstance(item.get("service_tier"), str) else None,
             account_key=item["account_key"] if isinstance(item.get("account_key"), str) else None,
             account_alias=item["account_alias"] if isinstance(item.get("account_alias"), str) else None,
+            switched_from=item["switched_from"] if isinstance(item.get("switched_from"), str) else None,
+            switch_reason=item["switch_reason"] if item.get("switch_reason") in ("5h", "Weekly", "quota") else None,
             client_ip=item["client_ip"] if isinstance(item.get("client_ip"), str) else None,
             quota=RequestQuota.from_log(item.get("quota")),
         )

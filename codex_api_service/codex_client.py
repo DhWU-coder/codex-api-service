@@ -444,7 +444,10 @@ def _status_code_for_error(error_type: str | None, error_code: str | None) -> in
         return 400
     if error_type == "service_unavailable_error" or error_code == "server_is_overloaded":
         return 503
-    if error_type == "rate_limit_error" or error_code in {"rate_limit_exceeded", "requests"}:
+    # 用量耗尽可能只出现在 SSE 的 type 或 code 字段，由账号池决定能否接续。
+    if error_type in {"rate_limit_error", "usage_limit_reached"} or error_code in {
+        "rate_limit_exceeded", "requests", "usage_limit_reached",
+    }:
         return 429
     if error_type == "authentication_error":
         return 401

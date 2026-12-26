@@ -1471,6 +1471,23 @@ describe("App theme mode", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "请求详情" })).toBeNull());
   });
 
+  it("日志标记成功换号，支持搜索并在详情中区分同名账号和耗尽窗口", async () => {
+    // 固定同名账号，确保换号方向可以用键尾辨认。
+    requestLogsResponse = [requestLogItems[0], {
+      ...requestLogItems[1], switched_from: "account-b", switch_reason: "Weekly"
+    }];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    const reason = "owner@example.com …ount-b → owner@example.com …ount-a · Weekly 额度耗尽";
+    expect(await screen.findByTitle(reason)).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("搜索日志"), { target: { value: "换号" } });
+    expect(screen.queryByText("/v1/chat/completions")).toBeNull();
+    fireEvent.click(screen.getByText("换号"));
+    const drawer = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    expect(drawer.getByText("自动换号")).toBeTruthy();
+    expect(drawer.getByText(reason)).toBeTruthy();
+  });
+
   it("分开展示额度余量、观测变化和估算，缺少 5h 时保留周额度的位置", async () => {
     // 故意将周窗口排在前面，保证两列始终按时长识别。
     const at = new Date(2026, 11, 21, 11, 30, 12).getTime() / 1000;

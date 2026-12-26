@@ -272,6 +272,9 @@ export type RequestLogItem = {
   service_tier?: string | null;
   account_key?: string | null;
   account_alias?: string | null;
+  // 仅成功接续的请求有来源账号，计量与过滤仍使用 account_key。
+  switched_from?: string | null;
+  switch_reason?: "5h" | "Weekly" | "quota" | null;
   client_ip?: string | null;
   quota?: RequestQuota | null;
 };

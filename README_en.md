@@ -58,15 +58,21 @@ restore an invalid account. Rejection records contain token fingerprints only, n
 For `/v1/responses`, the service uses `previous_response_id`, a replayed reasoning item ID
 (`rs_…`), or a hash of its `encrypted_content` to select the original OAuth account.
 Streaming and non-streaming responses register bindings on completion. The local binding
-database keeps hashes, account keys and expiry times for 30 days across restarts. Send
-the full context with each request. The service forwards reasoning items unchanged and
-uses `previous_response_id` only for local routing.
+database keeps hashes, internal keys and expiry times for 30 days across restarts. Send
+the full context with each request. The service uses `previous_response_id` only for local routing.
 
-Conflicting accounts, an unresolved binding or an unavailable original account produce a
-409 error (an SSE error event for streams). The request never moves to another account.
-For reasoning items from before the upgrade, supply a valid original `previous_response_id`
-or start a new conversation. If the original account still returns `invalid_encrypted_content`,
-check that the client sent the complete reasoning item.
+If the bound account runs out of its 5-hour or weekly quota before any output, the service
+uses weighted routing to select another enabled account that supports the same model.
+The new account receives the visible conversation, instructions and paired function or
+custom tool calls and results. The service drops prior encrypted reasoning items, keeps
+the model and reasoning settings, and updates the binding only after a completed response.
+Temporary rate limits, authentication failures and disabled accounts do not trigger this transfer.
+
+Missing history, unpaired tools, encrypted compaction, account-specific file references,
+unresolved bindings and conflicting histories prevent automatic continuation. A 409 error
+explains the issue. If no account has quota, wait for a reset. Streams report errors via SSE.
+Search for **换号** in the request log to see the accounts and the reason for a successful
+switch. The completing account receives the request and token counts.
 
 ## Configuration
 

@@ -1,5 +1,6 @@
 """用两个模拟账号验证 Responses 请求的推理项归属，隔离真实账号和上游。"""
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -203,3 +204,232 @@ async def test_upstream_validation_error_is_not_replayed_or_logged_verbatim(serv
     assert "新会话" in result.text and "rs_private" not in result.text
     assert len(sent) == 2 and sent[0][0] == sent[1][0]
     assert "rs_private" not in (tmp_path / "logs" / "requests.jsonl").read_text()
+
+
+def conversation() -> list[dict]:
+    """同时包含可见对话、推理和已完成的并行工具调用。"""
+    return [
+        {"role": "developer", "content": "保留指令"},
+        {"role": "user", "content": "读取两个文件"},
+        reasoning("start"),
+        {"type": "message", "role": "assistant", "id": "msg_first", "content": "开始读取"},
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": "{}"},
+        {"type": "custom_tool_call", "id": "ct_1", "call_id": "call_2", "name": "more", "input": "file"},
+        {"type": "custom_tool_call_output", "call_id": "call_2", "output": "第二份结果"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "第一份结果"},
+        {"role": "user", "content": "继续总结"},
+    ]
+
+
+def set_quota(pool, key: str, *, short: int = 80, week: int = 80) -> None:
+    """向调度器提供仍在有效期的两个主额度窗口。"""
+    pool._apply_usage(pool.runtimes[key], {"rateLimit": {"allowed": True, "windows": [
+        {"limitWindowSeconds": 18000, "remainingPercent": short, "resetAt": 4_102_444_800},
+        {"limitWindowSeconds": 604800, "remainingPercent": week, "resetAt": 4_102_444_800},
+    ]}})
+
+
+def bind_first(pool) -> tuple[str, str]:
+    """原会话和无关会话都属于首个账号，另一个账号可用于接续。"""
+    source, target = pool.runtimes
+    pool.bindings.bind("resp_start", source, item_keys=reasoning_keys([reasoning("start")]))
+    pool.bindings.bind("resp_other", source, item_keys=reasoning_keys([reasoning("other")]))
+    return source, target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("window", ["Weekly", "5h"])
+async def test_quota_switch_preserves_visible_history_and_is_sticky(service, stream: bool, window: str) -> None:
+    """预先耗尽时跳过原账号，保持模型、指令、工具配对，日志和后续请求归新账号。"""
+    client, pool, sent, replies = service
+    source, target = bind_first(pool)
+    set_quota(pool, source, short=0, week=0 if window == "Weekly" else 30)
+    replies.append(events(
+        {"type": "response.output_item.done", "item": reasoning("new")},
+        {"type": "response.completed", "response": {
+            "id": "resp_new", "usage": {"input_tokens": 42, "output_tokens": 7, "total_tokens": 49},
+        }},
+    ))
+    payload = {
+        "input": conversation(), "model": "test", "reasoning": {"effort": "high"},
+        "instructions": "原始指令", "previous_response_id": "resp_start", "stream": stream,
+    }
+    result = await client.post("/v1/responses", json=payload)
+    assert result.status_code == 200 and "resp_new" in result.text
+    assert len(sent) == 1 and pool.bindings.lookup("resp_new") == target
+    forwarded = sent[0][1]
+    assert forwarded["model"] == "test" and forwarded["reasoning"]["effort"] == "high"
+    assert forwarded["instructions"] == "原始指令" and "previous_response_id" not in forwarded
+    assert [item.get("role") for item in forwarded["input"]] == [
+        "developer", "user", "assistant", None, None, None, None, "user",
+    ]
+    assert not any("id" in item or "encrypted_content" in item for item in forwarded["input"])
+    assert [i["call_id"] for i in forwarded["input"] if "call_id" in i] == ["call_1", "call_2", "call_2", "call_1"]
+    assert forwarded["input"][-2]["output"] == "第一份结果"
+    logs = (await client.get("/admin/requests")).json()["items"]
+    assert len(logs) == 1 and logs[0]["usage"]["total"] == 49
+    assert logs[0]["switched_from"] == source and logs[0]["account_key"] == target
+    assert logs[0]["switch_reason"] == window and "opaque_start" not in json.dumps(logs)
+
+    # 原账号额度恢复后仍使用接续账号，同时剔除旧密文，保留接续账号的推理项。
+    set_quota(pool, source)
+    history = [*conversation(), reasoning("new"), {"role": "assistant", "content": "完成"}]
+    follow = await client.post("/v1/responses", json={"input": history, "previous_response_id": "resp_new"})
+    assert follow.status_code == 200 and sent[-1][0] == sent[0][0]
+    assert [i for i in sent[-1][1]["input"] if i.get("type") == "reasoning"] == [reasoning("new")]
+    assert "switched_from" not in (await client.get("/admin/requests")).json()["items"][0]
+    # 没有新的推理输出时，客户端只回放旧项也不能回到旧账号。
+    assert (await client.post("/v1/responses", json={"input": conversation()})).status_code == 200
+    assert sent[-1][0] == sent[0][0]
+    # 旧响应 ID 仍归原账号生成，不能把一句增量当作已经重建的可见对话。
+    incomplete = await client.post("/v1/responses", json={"input": "继续", "previous_response_id": "resp_start"})
+    assert incomplete.status_code == 409 and len(sent) == 3
+    assert pool.bindings.resolve("resp_other", set()).account_key == source
+    assert pool.bindings.lookup_reasoning(reasoning_keys([reasoning("start")])) == {source}
+    assert pool.scheduler.active_snapshot()[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("mode", ["frequency", "header", "refresh", "explicit", "started"])
+async def test_quota_switch_after_upstream_error(service, monkeypatch, stream: bool, mode: str) -> None:
+    """收到 429 时仅明确的用量耗尽可以接续，临时限流和已有输出不会重放。"""
+    client, pool, sent, replies = service
+    source, target = bind_first(pool)
+
+    async def refresh(key: str) -> None:
+        """模拟查询确认额度，避免访问真实账号。"""
+        assert key == source
+        if mode == "refresh":
+            set_quota(pool, key, short=0)
+
+    monkeypatch.setattr(pool, "refresh_account", refresh)
+    if mode == "started":
+        replies.append(events(
+            {"type": "response.output_text.delta", "delta": "已开始"},
+            {"type": "error", "code": "usage_limit_reached", "message": "用量不足"},
+        ))
+    elif mode == "explicit":
+        replies.append(events({"type": "error", "error": {"type": "usage_limit_reached", "message": "用量不足"}}))
+    else:
+        headers = {} if mode != "header" else {
+            "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-used-percent": "100",
+            "x-codex-secondary-reset-after-seconds": "6000",
+        }
+        replies.append(httpx.Response(429, headers=headers, json={"error": {"code": "rate_limit_exceeded"}}))
+    result = await client.post("/v1/responses", json={"stream": stream, "input": conversation()})
+    assert reasoning("start") in sent[0][1]["input"]
+    if mode in ("frequency", "started"):
+        assert len(sent) == 1 and "error" in result.text
+        assert pool.bindings.resolve("resp_start", set()).account_key == source
+    else:
+        assert len(sent) == 2 and sent[0][0] != sent[1][0]
+        assert "error" not in result.text and "opaque_start" not in json.dumps(sent[1][1])
+        row = (await client.get("/admin/requests")).json()["items"][0]
+        assert row["account_key"] == target and row["switched_from"] == source and row["quota"] is None
+        assert row["switch_reason"] == {"header": "Weekly", "refresh": "5h", "explicit": "quota"}[mode]
+    assert pool.scheduler.active_snapshot()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_incomplete_history_or_no_backup_never_moves_binding(service) -> None:
+    """没有可见历史、工具未配对、账号私有引用或没有可用额度时明确报错并保留原链。"""
+    client, pool, sent, _ = service
+    source, target = bind_first(pool)
+    set_quota(pool, source, week=0)
+    for history in (
+        "继续", [reasoning("start")], conversation()[:-2], conversation()[5:],
+        [*conversation(), {"type": "item_reference", "id": "msg_external"}],
+        [*conversation(), {"type": "compaction", "encrypted_content": "private"}],
+        [*conversation(), {"role": "user", "content": [{"type": "input_file", "file_id": "file_x"}]}],
+    ):
+        result = await client.post("/v1/responses", json={"previous_response_id": "resp_start", "input": history})
+        assert result.status_code == 409 and "完整" in result.text
+    set_quota(pool, target, short=0)
+    result = await client.post("/v1/responses", json={"input": conversation()})
+    assert result.status_code == 429 and "等待额度重置" in result.text
+    assert pool.bindings.resolve(None, reasoning_keys(conversation())).account_key == source
+    assert sent == [] and pool.scheduler.active_snapshot()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_second_move_and_failed_stream_preserve_session(service) -> None:
+    """切换中断时不登记新账号。随后成功切换两次，老推理项也能找到当前账号。"""
+    client, pool, sent, replies = service
+    source, second = bind_first(pool)
+    set_quota(pool, source, short=0)
+    replies.append(events({"type": "response.output_item.done", "item": reasoning("aborted")}))
+    failed = await client.post("/v1/responses", json={"input": conversation(), "stream": True})
+    assert "error" in failed.text and pool.bindings.resolve(None, reasoning_keys(conversation())).account_key == source
+    assert not pool.bindings.lookup_reasoning(reasoning_keys([reasoning("aborted")]))
+    replies.append(httpx.Response(200, json={"id": "resp_second", "output": [reasoning("second")]}))
+    assert (await client.post("/v1/responses", json={"input": conversation()})).status_code == 200
+    set_quota(pool, second, week=0)
+    credentials = CodexCredentials("c", "fake-refresh", 4_102_444_800_000, "account-c")
+    third = await pool.store.import_credentials(credentials, source="web-oauth")
+    pool._rebuild_runtimes()
+    pool.runtimes[third.key].models.update((ModelCatalogEntry("test", "测试"),))
+    history = [*conversation(), reasoning("second")]
+    result = await client.post("/v1/responses", json={"input": history, "previous_response_id": "resp_second"})
+    assert result.status_code == 200 and sent[-1][0] == "c"
+    assert not any(i.get("type") == "reasoning" for i in sent[-1][1]["input"])
+    assert pool.bindings.resolve("resp_second", reasoning_keys(conversation())).account_key == third.key
+    assert pool.bindings.resolve(None, reasoning_keys([reasoning("other")])).account_key == source
+    assert pool.scheduler.active_snapshot()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_parallel_followups_wait_for_one_switch(service, monkeypatch) -> None:
+    """同时续接同一会话时只让一个请求选账号，等待者不占槽，完成后复用结果。"""
+    client, pool, sent, _ = service
+    source, second = bind_first(pool)
+    set_quota(pool, source, week=0)
+    third = await pool.store.import_credentials(
+        CodexCredentials("c", "fake-refresh", 4_102_444_800_000, "account-c"), source="web-oauth",
+    )
+    pool._rebuild_runtimes()
+    pool.runtimes[third.key].models.update((ModelCatalogEntry("test", "测试"),))
+    started, finish = asyncio.Event(), asyncio.Event()
+    create = pool._create_with_authorizations
+
+    async def pause(runtime, payload):
+        """首个接续请求在上游阻塞，另一个账号仍有空闲槽。"""
+        started.set()
+        await finish.wait()
+        return await create(runtime, payload)
+
+    monkeypatch.setattr(pool, "_create_with_authorizations", pause)
+    first = asyncio.create_task(client.post("/v1/responses", json={"input": conversation()}))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    follow = asyncio.create_task(client.post("/v1/responses", json={
+        "input": conversation(), "previous_response_id": "resp_start",
+    }))
+    try:
+        await asyncio.sleep(0)
+        assert pool.scheduler.active_snapshot()[0] == 1
+    finally:
+        finish.set()
+        results = await asyncio.wait_for(asyncio.gather(first, follow), timeout=2)
+    assert all(r.status_code == 200 for r in results)
+    assert len(sent) == 2 and sent[0][0] == sent[1][0]
+    logs = (await client.get("/admin/requests")).json()["items"]
+    assert sum("switched_from" in row for row in logs) == 1
+    assert logs[0]["account_key"] == logs[1]["account_key"] in {second, third.key}
+    assert pool.scheduler.active_snapshot()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_switch_checks_model_and_excludes_expired_reading(service) -> None:
+    """已重置的旧快照不触发接续，无模型权限时不得换成另一个模型。"""
+    client, pool, sent, _ = service
+    source, target = bind_first(pool)
+    pool._apply_usage(pool.runtimes[source], {"rateLimit": {"windows": [
+        {"limitWindowSeconds": 18000, "remainingPercent": 0, "resetAt": 1},
+    ]}})
+    assert (await client.post("/v1/responses", json={"input": conversation()})).status_code == 409
+    set_quota(pool, source, short=0)
+    pool.runtimes[target].models.update((ModelCatalogEntry("another", "其他模型"),))
+    result = await client.post("/v1/responses", json={"input": conversation()})
+    assert result.status_code == 400 and result.json()["error"]["code"] == "model_not_found"
+    assert not sent and pool.bindings.resolve("resp_start", set()).account_key == source
