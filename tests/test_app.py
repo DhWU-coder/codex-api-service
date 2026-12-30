@@ -1581,6 +1581,10 @@ async def test_local_api_key_is_required_when_configured(tmp_path: Path) -> None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         denied = await client.get("/v1/models")
         allowed = await client.get("/v1/models", headers={"Authorization": "Bearer local-secret"})
+        # 查询失败证据也要先鉴权，不能通过空结果探测日志。
+        url = "/admin/requests/req_test/binding-failures"
+        assert (await client.get(url)).status_code == 401
+        assert (await client.get(url, headers={"Authorization": "Bearer local-secret"})).json() == {"items": []}
 
     # 未授权返回 401，正确 Bearer token 可以访问。
     assert denied.status_code == 401

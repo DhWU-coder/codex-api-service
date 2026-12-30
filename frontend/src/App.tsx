@@ -828,7 +828,10 @@ export function App() {
   const [logAccountFilter, setLogAccountFilter] = useState("all");
   const [logStatusFilter, setLogStatusFilter] = useState("all");
   // 详情保留打开时的记录，即使后续新增请求将它挤出最近记录范围也不会关闭。
-  const [selectedLog, setSelectedLog] = useState<RequestLogItem | null>(null);
+  // 回查在同一抽屉完成，返回时保留原来的列表筛选、滚动位置和详情。
+  const [logTrail, setLogTrail] = useState<RequestLogItem[]>([]);
+  const selectedLog = logTrail.at(-1) ?? null;
+  const setSelectedLog = useCallback((entry: RequestLogItem | null) => setLogTrail(entry ? [entry] : []), []);
   const selectedLogId = selectedLog?.id;
   const [logAccounts, setLogAccounts] = useState<LogAccount[]>([]);
   const [logScrollTop, setLogScrollTop] = useState(0);
@@ -1496,7 +1499,7 @@ export function App() {
       if (accounts) {
         setLogAccounts(accounts);
         if (!accounts.some((a) => a.key === logAccountFilter)) setLogAccountFilter("all");
-        if (selectedLog?.account_key && !accounts.some((a) => a.key === selectedLog.account_key)) {
+        if (logTrail.some((row) => row.account_key && !accounts.some((a) => a.key === row.account_key))) {
           setSelectedLog(null);
         }
       }
@@ -2865,6 +2868,11 @@ export function App() {
                 <span>安全元数据</span>
                 <h2 id="request-log-drawer-title">请求详情</h2>
               </div>
+              {logTrail.length > 1 && (
+                <button className="secondary-button" type="button" onClick={() => setLogTrail((trail) => trail.slice(0, -1))}>
+                  返回上一条
+                </button>
+              )}
               <button
                 aria-label="关闭请求详情"
                 className="icon-button"
@@ -2874,7 +2882,7 @@ export function App() {
                 <X size={18} />
               </button>
             </header>
-            <div className="request-log-drawer-body">
+            <div className="request-log-drawer-body" key={selectedLog.id}>
               <section className="request-detail-section">
                 <h3>请求</h3>
                 <div className="request-detail-grid">
@@ -2931,7 +2939,10 @@ export function App() {
                 </div>
               </section>
 
-              {selectedLog.binding && <BindingDetails info={selectedLog.binding} />}
+              {selectedLog.binding && (
+                <BindingDetails info={selectedLog.binding} logId={selectedLog.id} apiKey={apiKey}
+                  accounts={logAccounts} onOpen={(entry) => setLogTrail((trail) => [...trail, entry])} />
+              )}
 
               <section className="request-detail-section">
                 <h3>Tokens</h3>

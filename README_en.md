@@ -84,9 +84,17 @@ switch. The completing account receives the request and token counts.
 Search for **自动重建** to find completed rebuilds. Open **绑定诊断** in a new Responses
 log entry to inspect matches, expiry evidence, blocked rebuilds, reasoning output and
 write results. IDs and encrypted content count as separate indexes. A failed write
-preserves the completed response. The process can recognize up to 2,048 failed output
-indexes in memory for up to 30 days or until restart. Missing records without evidence
-are marked **证据不足**. Diagnostics contain only counts, flags and fixed status values.
+preserves the completed response. Search for **写入失败** and select **查看原请求日志**
+to inspect the original request while its account and log entry remain visible.
+
+The separate `binding_failures.sqlite3` database in the account directory retains output
+hashes, account keys, failure times, error categories and local log links for **15 days**
+across restarts. Reading a record does not extend retention. Expired evidence stops
+matching immediately and is purged on startup and hourly. Successful writes and account
+deletion clear the corresponding evidence. Normal bindings keep their 30-day lifetime.
+If the diagnostic database is unavailable, the service holds up to 2,048 indexes and
+2,048 links in memory and retries every minute and on shutdown. Unsaved evidence is
+lost on exit. Missing records without evidence are marked **证据不足**.
 
 ## Configuration
 

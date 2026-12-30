@@ -5,14 +5,14 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import time
-from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from .binding_diagnostics import BindingDiagnostics
+from .binding_diagnostics import BindingDiagnostics, FailureReason
+from .binding_failures import BindingFailureStore, Failure
 from .oauth_scheduler import BoundAccountUnavailable
 
 
@@ -114,18 +114,14 @@ class ResponseBindingStore:
         self._connection.execute("CREATE INDEX IF NOT EXISTS continuation_expiry ON continuation_routes(expires_at)")
         self._connection.commit()
         self._next_reasoning_cleanup = 0.0
-        # 写入失败时数据库可能完全不可用。只在内存中短期保留有限个摘要，不能用于选账号。
-        self._failed_outputs: OrderedDict[str, float] = OrderedDict()
+        self.failures = BindingFailureStore(self.path.with_name("binding_failures.sqlite3"), self.clock())
 
-    def note_failed_write(self, response_id: str | None, item_keys: set[str]) -> None:
-        """只标记本次完成的真实输出，不把历史输入或旧路由算作写入失败的输出。"""
-        expires_at = self.clock() + self.ttl_seconds
+    def note_failed_write(
+        self, response_id: str | None, item_keys: set[str], *, log_id: str, account_key: str, reason: FailureReason,
+    ) -> bool:
+        """主库写入失败时，只有本轮真实输出可用于关联，旧输入绝不算作失败标识。"""
         keys = item_keys | ({self._hash(response_id)} if response_id else set())
-        for key in keys:
-            self._failed_outputs[key] = expires_at
-            self._failed_outputs.move_to_end(key)
-            if len(self._failed_outputs) > 2048:
-                self._failed_outputs.popitem(last=False)
+        return bool(keys) and self.failures.record(keys, Failure(log_id, account_key, self.clock(), reason))
 
     def bind(
         self, response_id: str | None, account_key: str, *, item_keys: set[str] | None = None,
@@ -168,10 +164,7 @@ class ResponseBindingStore:
                 self._connection.execute("DELETE FROM continuation_routes WHERE expires_at <= ?", (now,))
                 self._next_reasoning_cleanup = now + 3600
         # 提交成功后再清除同标识的失败证据，事务回滚时仍可排查。
-        if self._failed_outputs:
-            self._failed_outputs.pop(response_hash, None)
-            for key in item_keys or ():
-                self._failed_outputs.pop(key, None)
+        self.failures.discard((item_keys or set()) | ({response_hash} if response_id else set()))
 
     def _reasoning_rows(self, item_keys: set[str]) -> list[tuple[str, str, str, float]]:
         """保留尚未清理的过期证据，长对话分批以避免超出 SQLite 参数数量限制。"""
@@ -191,6 +184,7 @@ class ResponseBindingStore:
 
     def resolve(
         self, previous: object, item_keys: set[str], diagnostics: BindingDiagnostics | None = None,
+        *, log_id: str | None = None,
     ) -> ResponseBinding | None:
         """区分无历史、缺失、过期与冲突。查询失败不能当成没有绑定。"""
         info = diagnostics if diagnostics is not None else BindingDiagnostics()
@@ -200,13 +194,13 @@ class ResponseBindingStore:
         if not previous_ref and not item_keys:
             return None
         try:
-            return self._resolve_refs(previous_ref, item_keys, info)
+            return self._resolve_refs(previous_ref, item_keys, info, log_id)
         except sqlite3.Error as error:
             info.lookup = "read_failed"
             raise RuntimeError("读取会话绑定失败，请稍后重试") from error
 
     def _resolve_refs(
-        self, previous_ref: str | None, item_keys: set[str], info: BindingDiagnostics,
+        self, previous_ref: str | None, item_keys: set[str], info: BindingDiagnostics, log_id: str | None,
     ) -> ResponseBinding:
         """先查真实来源，再查接续账号。旧标识即使能定位重建目标也不能获得真实归属。"""
         now = self.clock()
@@ -216,9 +210,13 @@ class ResponseBindingStore:
         info.matched = len(owners)
         expired = {item for item, _, _, expiry in records if expiry <= now} - owners.keys()
         info.expired = len(expired)
-        info.failed_keys = sum(
-            self._failed_outputs.get(key, 0) > now for key in item_keys - owners.keys() - expired
-        )
+        # 主库的确切归属和过期记录优先，故障证据只解释查无记录的标识。
+        row = self._response_row(previous_ref) if previous_ref else None
+        unresolved = item_keys - owners.keys() - expired
+        if previous_ref and not row:
+            unresolved.add(previous_ref)
+        failed = self.failures.match(unresolved, now, log_id)
+        info.failed_keys = len(failed & item_keys)
         destinations = {ref: key for _, key, ref in rows}
         missing = {"missing:" + item for item in item_keys - owners.keys()}
         conflict = "会话中混用了不同 OAuth 账号的历史记录，请只保留原账号的上下文或发起新会话"
@@ -228,7 +226,6 @@ class ResponseBindingStore:
 
         missing_previous = None
         if previous_ref:
-            row = self._response_row(previous_ref)
             if row and row[1] > now:
                 info.previous = "hit"
                 if previous_ref in destinations and destinations[previous_ref] != row[0]:
@@ -237,7 +234,7 @@ class ResponseBindingStore:
                 owners[previous_ref] = destinations[previous_ref] = row[0]
             else:
                 info.previous = "expired" if row else "missing"
-                if not row and self._failed_outputs.get(previous_ref, 0) > now:
+                if previous_ref in failed:
                     info.previous = "write_failed"
                 missing_previous = "missing:" + previous_ref
                 missing.add(missing_previous)
@@ -289,10 +286,13 @@ class ResponseBindingStore:
             responses = self._connection.execute("DELETE FROM response_bindings WHERE expires_at <= ?", (now,))
             items = self._connection.execute("DELETE FROM reasoning_bindings WHERE expires_at <= ?", (now,))
             routes = self._connection.execute("DELETE FROM continuation_routes WHERE expires_at <= ?", (now,))
+        self.failures.cleanup(now, force=True)
         return responses.rowcount + items.rowcount + routes.rowcount
 
     def close(self) -> None:
         """关闭本地 SQLite 连接。"""
+        self.failures.flush(self.clock())
+        self.failures.close()
         self._connection.close()
 
     @staticmethod

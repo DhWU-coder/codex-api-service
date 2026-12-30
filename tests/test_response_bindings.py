@@ -158,30 +158,131 @@ def test_rebuilt_route_survives_restart_without_claiming_original_ownership(tmp_
     assert all(raw not in path.read_bytes() for raw in (b"rs_missing", b"opaque_missing", b"resp_missing"))
 
 
-def test_failed_write_evidence_is_temporary_and_never_routes(tmp_path: Path) -> None:
-    """写入故障证据只保留在内存中，成功补写、超时或重启后不再报告。"""
+def test_failed_write_survives_restart_for_15_days_without_routing(tmp_path: Path) -> None:
+    """保留失败的原始时间，读取、关联及重启都不延长有效期，正常绑定仍为 30 天。"""
     from codex_api_service.binding_diagnostics import BindingDiagnostics
 
     path = tmp_path / "state.sqlite3"
     now = [100.0]
-    store = ResponseBindingStore(path, ttl_seconds=30, clock=lambda: now[0])
+    store = ResponseBindingStore(path, clock=lambda: now[0])
+    keys = reasoning_keys([{"type": "reasoning", "id": "rs_failed", "encrypted_content": "opaque_sensitive"}])
+    store.bind("resp_ok", "a")
+    assert store.note_failed_write("resp_failed", keys, log_id="req_origin", account_key="a", reason="locked")
+    store.close()
+
+    now[0] += 15 * 86400 - 1
+    info = BindingDiagnostics()
+    reopened = ResponseBindingStore(path, clock=lambda: now[0])
+    assert reopened.resolve("resp_failed", keys, info, log_id="req_replay").account_key is None
+    assert info.previous == "write_failed" and info.failed_keys == 2
+    assert not reopened.lookup_reasoning(keys) and reopened.lookup("resp_failed") is None
+    failures = reopened.failures.related("req_replay", now[0])
+    assert len(failures) == 1 and failures[0].log_id == "req_origin"
+    assert failures[0].failed_at == 100 and failures[0].account_key == "a" and failures[0].reason == "locked"
+    now[0] += 1
+    reopened.resolve("resp_failed", keys, info)
+    assert info.previous == "missing" and info.failed_keys == 0
+    assert reopened.lookup("resp_ok") == "a"
+    assert not reopened.failures.related("req_replay", now[0])
+    reopened.close()
+
+    # 即使后台清理尚未来得及执行，启动时也会移除已到期的关联记录。
+    again = ResponseBindingStore(path, clock=lambda: now[0])
+    again.close()
+    evidence_path = tmp_path / "binding_failures.sqlite3"
+    with sqlite3.connect(evidence_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM failures").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM matches").fetchone() == (0,)
+    for value in (b"resp_failed", b"rs_failed", b"opaque_sensitive"):
+        assert value not in evidence_path.read_bytes()
+
+
+def test_failed_output_cleanup_is_scoped_and_persistent(tmp_path: Path) -> None:
+    """补写一条标识只清除这一条。删除账号还会清理关联，不影响其他账号。"""
+    from codex_api_service.binding_diagnostics import BindingDiagnostics
+
+    path = tmp_path / "state.sqlite3"
+    store = ResponseBindingStore(path)
     keys = reasoning_keys([{"type": "reasoning", "id": "rs_failed"}])
     info = BindingDiagnostics()
-    store.note_failed_write("resp_failed", keys)
-    assert store.resolve("resp_failed", keys, info).account_key is None
-    assert info.previous == "write_failed" and info.failed_keys == 1
-    store.bind("resp_failed", "a", item_keys=keys)
-    assert store.resolve("resp_failed", keys, info).account_key == "a"
-    assert info.previous == "hit" and info.failed_keys == 0
-    store.note_failed_write("resp_lost", set())
-    now[0] += 30
-    store.resolve("resp_lost", set(), info)
+    for account in ("a", "b"):
+        store.note_failed_write(f"resp_{account}", keys if account == "a" else set(),
+                                log_id=f"req_{account}", account_key=account, reason="io")
+    store.resolve("resp_b", keys, info, log_id="req_both")
+    assert len(store.failures.related("req_both", store.clock())) == 2
+    store.bind("resp_a", "a")
+    store.resolve("resp_a", keys, info)
+    assert info.previous == "hit" and info.failed_keys == 1
+    store.bind(None, "a", item_keys=keys)
+    store.close()
+
+    reopened = ResponseBindingStore(path)
+    reopened.resolve("resp_a", keys, info)
+    assert info.previous == "hit" and info.matched == 1 and info.failed_keys == 0
+    assert [f.log_id for f in reopened.failures.related("req_both", reopened.clock())] == ["req_b"]
+    reopened.failures.delete_account("b")
+    assert not reopened.failures.related("req_both", reopened.clock())
+    reopened.resolve("resp_b", set(), info)
     assert info.previous == "missing"
-    store.note_failed_write("resp_other", set())
+    reopened.close()
+
+
+def test_diagnostic_db_failure_uses_memory_then_recovers(tmp_path: Path) -> None:
+    """模拟诊断库锁定，仍可定位失败和原请求，恢复后补存保留最初的时间。"""
+    from codex_api_service.binding_diagnostics import BindingDiagnostics
+
+    now = [100.0]
+    path = tmp_path / "state.sqlite3"
+    store = ResponseBindingStore(path, clock=lambda: now[0])
+    info = BindingDiagnostics()
+    with sqlite3.connect(tmp_path / "binding_failures.sqlite3") as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        assert not store.note_failed_write("resp_old", set(), log_id="req_old", account_key="a", reason="io")
+        assert store.resolve("resp_old", set(), info, log_id="req_retry").account_key is None
+        assert info.previous == "write_failed"
+        assert store.failures.related("req_retry", now[0])[0].log_id == "req_old"
+        # 诊断库不可用不应使正常的绑定提交失败。
+        store.bind("resp_new", "b")
+        assert store.lookup("resp_new") == "b"
+    now[0] += 61
+    store.failures.cleanup(now[0])
     store.close()
     reopened = ResponseBindingStore(path, clock=lambda: now[0])
-    try:
-        reopened.resolve("resp_other", set(), info)
-        assert info.previous == "missing"
-    finally:
-        reopened.close()
+    assert reopened.failures.related("req_retry", now[0])[0].failed_at == 100
+    reopened.resolve("resp_old", set(), info)
+    assert info.previous == "write_failed"
+    reopened.close()
+
+
+def test_failed_evidence_cleanup_retries_before_next_lookup(tmp_path: Path) -> None:
+    """清理期间诊断库被锁定，恢复后不得把已补写和已删除账号的记录重新展示。"""
+    store = ResponseBindingStore(tmp_path / "state.sqlite3")
+    keys = reasoning_keys([{"type": "reasoning", "id": "rs_previous"}])
+    store.note_failed_write(None, keys, log_id="req_a", account_key="a", reason="other")
+    store.note_failed_write("resp_b", set(), log_id="req_b", account_key="b", reason="locked")
+    store.resolve("resp_b", keys, log_id="req_history")
+    assert len(store.failures.related("req_history", store.clock())) == 2
+    with sqlite3.connect(store.failures.path) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        store.bind(None, "a", item_keys=keys)
+        store.failures.delete_account("b")
+    assert not store.failures.related("req_history", store.clock())
+    store.close()
+
+
+def test_shutdown_retries_failed_evidence_and_keeps_only_latest_source(tmp_path: Path) -> None:
+    """服务正常退出时尝试补存，重复失败后旧关联不能指向新请求。"""
+    path = tmp_path / "state.sqlite3"
+    store = ResponseBindingStore(path)
+    store.note_failed_write("resp_repeat", set(), log_id="req_1", account_key="a", reason="locked")
+    store.resolve("resp_repeat", set(), log_id="req_first")
+    with sqlite3.connect(store.failures.path) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        assert not store.note_failed_write("resp_repeat", set(), log_id="req_2", account_key="a", reason="full")
+        store.resolve("resp_repeat", set(), log_id="req_latest")
+    store.close()
+    reopened = ResponseBindingStore(path)
+    assert not reopened.failures.related("req_first", reopened.clock())
+    found = reopened.failures.related("req_latest", reopened.clock())
+    assert len(found) == 1 and found[0].log_id == "req_2" and found[0].reason == "full"
+    reopened.close()

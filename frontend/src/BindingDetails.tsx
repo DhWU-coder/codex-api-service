@@ -1,4 +1,14 @@
-import type { BindingDiagnostics } from "./types";
+import { useEffect, useState } from "react";
+import { fetchBindingFailures } from "./api";
+import { formatLogTimestamp } from "./requestLogs";
+import type { BindingDiagnostics, BindingFailure, BindingFailureReason, LogAccount, RequestLogItem } from "./types";
+
+// 展示稳定的错误分类，避免把数据库异常消息带到界面或日志中。
+const failureLabels: Record<BindingFailureReason, string> = {
+  locked: "SQLite 数据库锁定", readonly: "SQLite 数据库只读", full: "存储空间已满",
+  open: "无法打开数据库", io: "数据库读写异常", corrupt: "数据库损坏或格式异常",
+  constraint: "数据库约束冲突", other: "其他数据库错误"
+};
 
 // 日志搜索和详情共用同一套文案，未命中的标识不能单凭时间推断为过期。
 const lookupLabels = {
@@ -43,12 +53,55 @@ export function bindingSearchText(info?: BindingDiagnostics) {
   return [
     info.rebuilt ? rebuildLabel : lookupLabels[info.lookup], previousLabels[info.previous], writeLabels[info.write],
     info.blocked && blockedLabels[info.blocked], info.expired && "已过期",
-    info.failed_keys && "曾写入失败", uncertain(info) && "证据不足"
+    info.failed_keys && "曾写入失败", uncertain(info) && "证据不足",
+    info.write_error && failureLabels[info.write_error]
   ].filter(Boolean).join(" ");
 }
 
+type RelatedProps = {
+  apiKey: string;
+  logId: string;
+  accounts: LogAccount[];
+  onOpen: (entry: RequestLogItem) => void;
+};
+
+function RelatedFailures({ apiKey, logId, accounts, onOpen }: RelatedProps) {
+  // 详情切换或关闭时取消回查，不能把迟到的数据展示在另一条请求下。
+  const [items, setItems] = useState<BindingFailure[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchBindingFailures(apiKey, logId, controller.signal)
+      .then((rows) => { if (!controller.signal.aborted) setItems(rows); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [apiKey, logId]);
+
+  if (failed) return <p className="log-quota-note">暂时无法读取关联请求，请重新打开详情。</p>;
+  if (!items) return <p className="log-quota-note">正在查询关联请求…</p>;
+  const visible = items.filter((item) => accounts.some((a) => a.key === item.account_key));
+  if (!visible.length) return <p className="log-quota-note">关联证据已清理或不可用。失败记录保留 15 天。</p>;
+  return visible.map(({ account_key, failed_at, reason, entry }, index) => {
+    const account = accounts.find((a) => a.key === account_key);
+    return (
+      <div key={entry?.id ?? index} className="request-detail-grid log-quota-window">
+        <div><span>此前失败时间</span><strong>{formatLogTimestamp(new Date(failed_at * 1000).toISOString())}</strong></div>
+        <div><span>失败原因</span><strong>{failureLabels[reason] ?? failureLabels.other}</strong></div>
+        <div className="request-detail-wide">
+          <span>原请求账号</span><strong>{account?.alias || "账号"} · …{account_key.slice(-6)}</strong>
+        </div>
+        {entry ? (
+          <button type="button" className="secondary-button inline-field-button request-detail-wide" onClick={() => onOpen(entry)}>
+            查看原请求日志
+          </button>
+        ) : <p className="log-quota-note request-detail-wide">原请求日志不可用</p>}
+      </div>
+    );
+  });
+}
+
 // 未完成的流如果已经出现过推理项，仍可报告已观察到的索引，但不会显示写入成功。
-export function BindingDetails({ info }: { info: BindingDiagnostics }) {
+export function BindingDetails({ info, ...related }: { info: BindingDiagnostics } & RelatedProps) {
   const lookupFailed = info.lookup === "read_failed";
   const output = info.output_reasoning == null ? "未确认" : info.output_reasoning ? "有" : "无";
   const indexes = info.output_reasoning ? ` · ${info.output_keys} 个索引` : "";
@@ -70,10 +123,15 @@ export function BindingDetails({ info }: { info: BindingDiagnostics }) {
         )}
         <div><span>输出推理项</span><strong>{output}{indexes}</strong></div>
         <div><span>本轮响应 ID</span><strong>{info.has_response_id == null ? "未确认" : info.has_response_id ? "有" : "无"}</strong></div>
-        <div className="request-detail-wide"><span>绑定写入</span><strong>{writeLabels[info.write]}</strong></div>
+        <div className="request-detail-wide">
+          <span>绑定写入</span>
+          <strong>{writeLabels[info.write]}{info.write_error && ` · ${failureLabels[info.write_error]}`}</strong>
+          {info.evidence_saved === true && <span>失败证据已保存，保留 15 天</span>}
+          {info.evidence_saved === false && <span>当时仅存入内存，后台将重试保存</span>}
+        </div>
       </div>
       {!lookupFailed && (info.failed_keys > 0 || info.previous === "write_failed") && (
-        <p className="log-quota-note">服务在处理该请求前，曾记录到相同输出标识的绑定写入失败。</p>
+        <RelatedFailures key={related.logId} {...related} />
       )}
       {uncertain(info) && (
         <p className="log-quota-note">部分标识查无记录。现有证据不足，无法区分旧会话、过期后已清理或当时未成功写入。</p>

@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 from .account_models import AccountModels, fetch_account_models
 from .auth import OAuthLoginRequired, credentials_expired_or_near
 from .binding_diagnostics import BindingDiagnostics
+from .binding_failures import failure_reason
 from .codex_client import CodexClient, CodexHTTPStatusError, _codex_client_version
 from .codex_usage import (
     CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot, merge_request_quota, usage_failure_reason,
@@ -35,6 +36,7 @@ from .oauth_scheduler import (
     account_dispatch_weight,
 )
 from .oauth_sync import OAuthSyncService
+from .request_log import new_log_id
 from .request_quota import QuotaHistory, RequestQuota
 from .response_bindings import ResponseBinding, ResponseBindingStore, reasoning_keys
 from .usage_log import extract_usage
@@ -89,6 +91,7 @@ class AccountRuntime:
 class RequestBinding:
     """请求内的临时输出索引不进入诊断，也不跨账号重试复用。"""
 
+    log_id: str = field(default_factory=new_log_id)
     info: BindingDiagnostics = field(default_factory=BindingDiagnostics)
     output_keys: set[str] = field(default_factory=set, repr=False)
 
@@ -398,14 +401,14 @@ class OAuthAccountPool:
         """先校验历史再尝试接续，只有已完成的响应才能改变绑定。"""
         previous = payload.get("previous_response_id")
         item_keys = reasoning_keys(payload.get("input"), include_references=True)
-        context = self.bindings.resolve(previous, item_keys, binding.info)
+        context = self.bindings.resolve(previous, item_keys, binding.info, log_id=binding.log_id)
         original = self._upstream_payload(payload)
         upstream = original
         if context and context.account_key is None:
             # 先拒绝只有增量的请求。并发重建成功后，等待者复用已选目标。
             upstream = continuation_payload(original, context, switching=True)
             await self._lock_continuation(stack, context)
-            context = self.bindings.resolve(previous, item_keys, binding.info)
+            context = self.bindings.resolve(previous, item_keys, binding.info, log_id=binding.log_id)
             if context and context.account_key is not None:
                 await stack.aclose()
                 upstream = original
@@ -421,7 +424,7 @@ class OAuthAccountPool:
             if switch_reason and bound and context:
                 # 同一会话的并行请求可能同时发现额度耗尽，先等在途接续完成再复查目标。
                 await self._lock_continuation(stack, context)
-                current = self.bindings.resolve(previous, item_keys, binding.info)
+                current = self.bindings.resolve(previous, item_keys, binding.info, log_id=binding.log_id)
                 if not current or current.account_key is None:
                     raise BoundAccountUnavailable("会话绑定已过期，请发起新会话")
                 if current.account_key != bound:
@@ -575,6 +578,11 @@ class OAuthAccountPool:
         """返回当前请求最后一次实际选中账户的安全元数据。"""
         metadata = self._request_account.get()
         return dict(metadata) if metadata is not None else None
+
+    def request_log_id(self) -> str | None:
+        """流式和非流式都使用同一个请求上下文中的本地日志编号。"""
+        binding = self._request_binding.get()
+        return binding.log_id if binding else None
 
     def request_binding_diagnostics(self) -> BindingDiagnostics | None:
         """只返回可持久化的统计和结果，避免后续事件影响已写入的快照。"""
@@ -776,6 +784,7 @@ class OAuthAccountPool:
             self.config.project_root / "logs" / "requests.jsonl", self.config.usage.path, {key},
         )
         await self.store.delete(key, cleanup=cleanup)
+        self.bindings.failures.delete_account(key)
 
     def usage_for_statistics(self) -> list[dict[str, Any]]:
         """日志轮询仅读取内存中的额度与归属，不检查凭据或更新调度状态。"""
@@ -963,6 +972,7 @@ class OAuthAccountPool:
                     # 单次同步失败不能让刷新循环永久退出，也不能暴露原始认证错误。
                     logger.warning("OAuth 登录同步失败，后台额度刷新将继续重试")
                 now = time.time()
+                self.bindings.failures.cleanup(self.bindings.clock())
                 due = [key for key, runtime in self.runtimes.items() if runtime.next_refresh_at <= now]
                 for key in due:
                     self._start_account_refresh(key)
@@ -1053,10 +1063,15 @@ class OAuthAccountPool:
                         response_id, runtime.record.key,
                         item_keys=binding.output_keys, context=context,
                     )
-                except sqlite3.Error:
+                except sqlite3.Error as error:
                     # 已生成结果不能重试，避免重复执行工具。只记录失败事实，不回显数据库异常。
                     info.write = "failed"
-                    self.bindings.note_failed_write(response_id, binding.output_keys)
+                    info.write_error = failure_reason(error)
+                    if has_output_key:
+                        info.evidence_saved = self.bindings.note_failed_write(
+                            response_id, binding.output_keys, log_id=binding.log_id,
+                            account_key=runtime.record.key, reason=info.write_error,
+                        )
                     logger.warning("响应已完成，但会话绑定写入失败")
                 else:
                     info.write = "saved" if has_output_key else "route_only"

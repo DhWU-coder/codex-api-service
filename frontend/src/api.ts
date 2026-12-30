@@ -4,6 +4,7 @@ import type {
   AdminHealth,
   AdminModelCatalog,
   AuthReloadResult,
+  BindingFailure,
   CodexUsageSnapshot,
   ParsedChatStreamEvent,
   QuotaEstimates,
@@ -292,6 +293,17 @@ export async function fetchRequestLogs(
     throw new Error(`请求日志读取失败：${await responseErrorMessage(response)}`);
   }
   return response.json();
+}
+
+// 只有已命中失败证据的请求详情需要回查，避免轮询日志时反复读取关联记录。
+export async function fetchBindingFailures(
+  apiKey: string, logId: string, signal: AbortSignal
+): Promise<BindingFailure[]> {
+  const response = await fetch(`/admin/requests/${encodeURIComponent(logId)}/binding-failures`, {
+    headers: buildAuthHeaders(apiKey), signal, cache: "no-store"
+  });
+  if (!response.ok) throw new Error("暂时无法读取关联请求");
+  return (await response.json()).items;
 }
 
 // 统计使用完整历史，独立于日志页的筛选和加载条数。

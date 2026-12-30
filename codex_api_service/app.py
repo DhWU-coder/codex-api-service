@@ -614,6 +614,34 @@ def create_app(
         # 大文件读取和聚合放在工作线程，避免长时间阻塞转发中的请求。
         return await asyncio.to_thread(request_statistics, request_log, accounts)
 
+    @app.get("/admin/requests/{log_id}/binding-failures")
+    async def admin_binding_failures(log_id: str, request: Request) -> dict[str, Any]:
+        """按需查找关联日志，和日志列表共用鉴权及已登录账号范围。"""
+        _require_local_auth(request, app_config)
+        if account_pool is None:
+            return {"items": []}
+        store = account_pool.bindings
+        failures = store.failures.related(log_id, store.clock())
+        if not failures:
+            return {"items": []}
+        entries = await asyncio.to_thread(request_log.by_ids, {log_id, *(f.log_id for f in failures)})
+        accounts = {a["key"] for a in account_pool.usage_for_statistics()}
+        current = entries.get(log_id)
+        if not current or (current.account_key and current.account_key not in accounts):
+            return {"items": []}
+        items = []
+        for failure in failures:
+            if failure.account_key not in accounts:
+                continue
+            # 原日志可能延迟落盘或已经清理。只返回与故障账号一致的那一条。
+            source = entries.get(failure.log_id)
+            items.append({
+                "account_key": failure.account_key, "failed_at": failure.failed_at,
+                "reason": failure.reason,
+                "entry": source.to_dict() if source and source.account_key == failure.account_key else None,
+            })
+        return {"items": items}
+
     @app.get("/admin/dashboard")
     def admin_dashboard(request: Request, range: str = "today", recent_days: int = 7) -> dict[str, Any]:
         """按完整持久化历史返回轻量看板聚合结果。"""
@@ -1118,6 +1146,11 @@ def _request_account_log_fields(
     """响应链拦截可能没有选中账号，也应独立保留结构化诊断。"""
     safe_fields: dict[str, str | RequestQuota | BindingDiagnostics] = {}
     try:
+        if isinstance(client, OAuthAccountPool):
+            # 仅使用服务自己生成的日志编号，不信任客户端或上游提供的 ID。
+            log_id = client.request_log_id()
+            if log_id:
+                safe_fields["log_id"] = log_id
         if path == "/v1/responses":
             getter = getattr(client, "request_binding_diagnostics", None)
             binding = getter() if callable(getter) else None

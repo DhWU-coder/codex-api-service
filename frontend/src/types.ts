@@ -254,6 +254,15 @@ export type RequestStatistics = {
   accounts: (LogAccount & { cycles: RequestCycle[] })[];
 };
 
+// 故障只带固定分类和当前可见的原日志，不返回输出摘要或数据库错误原文。
+export type BindingFailureReason = "locked" | "readonly" | "full" | "open" | "io" | "corrupt" | "constraint" | "other";
+export type BindingFailure = {
+  account_key: string;
+  failed_at: number;
+  reason: BindingFailureReason;
+  entry: RequestLogItem | null;
+};
+
 // 只传递诊断计数与结果，不向浏览器下发推理标识、密文或索引值。
 export type BindingDiagnostics = {
   previous: "none" | "hit" | "missing" | "expired" | "write_failed" | "unchecked";
@@ -268,6 +277,8 @@ export type BindingDiagnostics = {
   has_response_id: boolean | null;
   write: "not_completed" | "no_keys" | "route_only" | "saved" | "failed";
   rebuilt: boolean;
+  write_error?: BindingFailureReason;
+  evidence_saved?: boolean | null;
 };
 
 // 请求日志列表中的单条元数据记录。

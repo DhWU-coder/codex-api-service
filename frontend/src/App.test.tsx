@@ -284,6 +284,21 @@ describe("App theme mode", () => {
             { key: "account-c", alias: "新账号", plan: null, cycles: [] }
           ] });
         }
+        // 原请求不在当前分页内，只能从按编号回查的接口取得。
+        if (url === "/admin/requests/req_dashboard_1/binding-failures") {
+          return Response.json({ items: [{
+            account_key: "account-b", failed_at: new Date(2026, 11, 30, 10, 2, 3).getTime() / 1000,
+            reason: "locked", entry: {
+              ...requestLogItems[1], id: "req_source", account_key: "account-b", request_id: "resp_source",
+              binding: {
+                previous: "none", input_keys: 0, matched: 0, expired: 0, failed_keys: 0, lookup: "new",
+                blocked: null, output_reasoning: true, output_keys: 2, has_response_id: true,
+                write: "failed", write_error: "locked", evidence_saved: true, rebuilt: false
+              }
+            }
+          }] });
+        }
+        if (url.endsWith("/binding-failures")) return Response.json({ items: [] });
         if (url.startsWith("/admin/requests")) {
           const limit = new URL(url, "http://test").searchParams.get("limit") || "1000";
           const items = limit === "all" ? requestLogsResponse : requestLogsResponse.slice(0, Number(limit));
@@ -1552,6 +1567,35 @@ describe("App theme mode", () => {
     expect(drawer.getByText("已写入")).toBeTruthy();
     expect(drawer.queryByText(/证据不足/)).toBeNull();
     expect(screen.queryByText("/v1/chat/completions")).toBeNull();
+    expect(await drawer.findByText("2026-12-30 10:02:03")).toBeTruthy();
+    expect(drawer.getByText("SQLite 数据库锁定")).toBeTruthy();
+    expect(drawer.getByText("owner@example.com · …ount-b")).toBeTruthy();
+    fireEvent.click(drawer.getByRole("button", { name: "查看原请求日志" }));
+    expect(drawer.getByText("resp_source")).toBeTruthy();
+    expect(drawer.getByText("绑定写入失败 · SQLite 数据库锁定")).toBeTruthy();
+    expect(drawer.getByText("失败证据已保存，保留 15 天")).toBeTruthy();
+    fireEvent.click(drawer.getByRole("button", { name: "返回上一条" }));
+    expect(drawer.getByText("resp_1")).toBeTruthy();
+    expect(await drawer.findByText("查看原请求日志")).toBeTruthy();
+  });
+
+  it("关联已清理时保留请求当时的诊断，隐藏原请求入口", async () => {
+    // 历史诊断能确认当时匹配过的事实，15 天后不能再打开来源。
+    requestLogsResponse = [{
+      ...requestLogItems[1], id: "req_expired_link",
+      binding: {
+        previous: "write_failed", input_keys: 0, matched: 0, expired: 0, failed_keys: 0, lookup: "missing",
+        blocked: "messages", output_reasoning: null, output_keys: 0, has_response_id: null,
+        write: "not_completed", rebuilt: false
+      }
+    }];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    fireEvent.click(await screen.findByText("/v1/responses"));
+    const drawer = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    expect(await drawer.findByText(/关联证据已清理或不可用/)).toBeTruthy();
+    expect(drawer.getByText("曾写入失败")).toBeTruthy();
+    expect(drawer.queryByText("查看原请求日志")).toBeNull();
   });
 
   it("分开展示额度余量、观测变化和估算，缺少 5h 时保留周额度的位置", async () => {

@@ -649,3 +649,50 @@ def test_binding_diagnostics_ignore_unknown_and_invalid_log_fields(tmp_path) -> 
     logs = RequestLogStore(path=path).list_recent()
     assert len(logs) == 4 and sum("binding" in log for log in logs) == 1
     assert "rs_" not in str(logs) and "opaque_missing" not in str(logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_binding_failures_link_original_log_across_restarts(service, stream, tmp_path) -> None:
+    """模拟真实 SQLite 写锁与两次重启，跨分页定位原日志，限制账号范围，验证到期与脱敏。"""
+    from codex_api_service.response_bindings import ResponseBindingStore
+
+    client, pool, sent, _ = service
+    path = pool.bindings.path
+    now = [1000.0]
+    pool.bindings.clock = lambda: now[0]
+    pool.bindings._connection.execute("PRAGMA busy_timeout = 5")
+    with sqlite3.connect(path) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        response = await client.post("/v1/responses", json={"input": "不记录正文", "stream": stream})
+    assert response.status_code == 200 and "resp_1" in response.text and len(sent) == 1
+    origin = (await client.get("/admin/requests?limit=1")).json()["items"][0]
+    assert origin["binding"]["write_error"] == "locked" and origin["binding"]["evidence_saved"]
+    pool.bindings.close()
+    now[0] += 60
+    pool.bindings = ResponseBindingStore(path, clock=lambda: now[0])
+    payload = {"input": [reasoning(sent[0][0])], "previous_response_id": "resp_1", "stream": stream}
+    replay = await client.post("/v1/responses", json=payload)
+    assert "previous_response_account_unavailable" in replay.text and len(sent) == 1
+    current = (await client.get("/admin/requests?limit=1")).json()["items"][0]
+    assert current["id"] != origin["id"] and current["account_key"] is None
+    assert current["binding"]["previous"] == "write_failed" and current["binding"]["failed_keys"] == 2
+    pool.bindings.close()
+    pool.bindings = ResponseBindingStore(path, clock=lambda: now[0])
+    url = f"/admin/requests/{current['id']}/binding-failures"
+    result = (await client.get(url)).json()
+    assert result["items"] == [{
+        "failed_at": 1000, "reason": "locked", "account_key": origin["account_key"], "entry": origin,
+    }]
+    for value in ("不记录正文", "opaque_", "rs_", *reasoning_keys(payload["input"])):
+        assert value not in str(result)
+    for value in ("不记录正文", "opaque_", "rs_", "resp_1"):
+        assert value.encode() not in pool.bindings.failures.path.read_bytes()
+    # 原账号不再可见时，不能从一条无账号的 409 查到该账号的信息。
+    runtime = pool.runtimes[origin["account_key"]]
+    runtime.status = "login_required"
+    assert (await client.get(url)).json()["items"] == []
+    runtime.status = "available"
+    now[0] = 1000 + 15 * 86400
+    assert (await client.get(url)).json()["items"] == []
+    assert "output_hash" not in (tmp_path / "logs" / "requests.jsonl").read_text()

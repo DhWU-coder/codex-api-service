@@ -5,6 +5,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, ValidationError
 
 
+FailureReason = Literal["locked", "readonly", "full", "open", "io", "corrupt", "constraint", "other"]
 HistoryProblem = Literal["messages", "tools", "private_reference", "compaction", "unsupported"]
 
 
@@ -16,7 +17,7 @@ class BindingDiagnostics(BaseModel):
     input_keys: NonNegativeInt = 0
     matched: NonNegativeInt = 0
     expired: NonNegativeInt = 0
-    # 仅统计当前进程确实见过输出写入失败、且库中没有记录的标识。
+    # 只统计有失败证据且主库中没有记录的标识。
     failed_keys: NonNegativeInt = 0
     lookup: Literal["new", "bound", "route", "missing", "conflict", "previous_unresolved", "read_failed"] = "new"
     blocked: HistoryProblem | None = None
@@ -26,6 +27,14 @@ class BindingDiagnostics(BaseModel):
     has_response_id: bool | None = None
     write: Literal["not_completed", "no_keys", "route_only", "saved", "failed"] = "not_completed"
     rebuilt: bool = False
+    # 本轮故障只持久化固定分类。具体的历史关联由独立诊断库限时保存。
+    write_error: FailureReason | None = None
+    evidence_saved: bool | None = None
+
+    def to_log(self) -> dict:
+        """无本轮写入故障时省略新增字段，保持原有日志结构。"""
+        exclude = {"write_error", "evidence_saved"} if self.write_error is None else set()
+        return self.model_dump(mode="json", exclude=exclude)
 
     @classmethod
     def from_log(cls, value: object) -> Self | None:

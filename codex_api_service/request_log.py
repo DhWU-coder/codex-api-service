@@ -18,6 +18,11 @@ from .request_quota import RequestQuota
 from .usage_log import extract_usage
 
 
+def new_log_id() -> str:
+    """本地日志编号可在绑定写入前生成，不依赖上游是否返回响应 ID。"""
+    return f"req_{uuid4().hex}"
+
+
 @dataclass(frozen=True)
 class _FileStamp:
     """文件替换、截断或原地改写都需要使之前的游标失效。"""
@@ -80,7 +85,7 @@ class RequestLogEntry:
                if self.switched_from and self.switch_reason else {}),
             "client_ip": self.client_ip,
             "quota": self.quota.model_dump(mode="json") if self.quota else None,
-            **({"binding": self.binding.model_dump(mode="json")} if self.binding else {}),
+            **({"binding": self.binding.to_log()} if self.binding else {}),
         }
 
 
@@ -131,12 +136,13 @@ class RequestLogStore:
         client_ip: str | None = None,
         quota: RequestQuota | None = None,
         binding: BindingDiagnostics | None = None,
+        log_id: str | None = None,
     ) -> RequestLogEntry:
         """追加一条请求元数据日志。"""
         # usage 统一映射到 codex-usage 的字段，方便前端直接显示。
         normalized_usage = extract_usage(usage)
         entry = RequestLogEntry(
-            id=f"req_{uuid4().hex}",
+            id=log_id or new_log_id(),
             timestamp=datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             method=method,
             path=path,
@@ -204,6 +210,10 @@ class RequestLogStore:
         if estimate and (not delta or length or revision != estimate_revision):
             result["estimates"] = estimate(entries, count)
         return result
+
+    def by_ids(self, ids: set[str]) -> dict[str, RequestLogEntry]:
+        """同一份历史快照中只提取所需的本地日志，不受列表加载条数限制。"""
+        return {entry.id: entry for entry in self._history().entries if entry.id in ids}
 
     def account_entries(self) -> list[RequestLogEntry]:
         """按新到旧读取有账号标识的完整历史，跳过无法归属的旧版用量记录。"""
