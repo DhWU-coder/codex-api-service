@@ -47,6 +47,7 @@ import {
   reloadCodexAuth,
   saveAdminConfig
 } from "./api";
+import { BindingDetails, bindingSearchText, rebuildLabel } from "./BindingDetails";
 import {
   formatCompactNumber,
   formatDuration,
@@ -1465,7 +1466,10 @@ export function App() {
       if (!statusMatches) return false;
       if (!query) return true;
       const switchText = item.switched_from ? "自动换号 " + formatAccountSwitch(item, logAccounts) : "";
-      const queryText = [item.path, item.model, item.status_code, item.request_id, item.error, item.account_alias, switchText]
+      const queryText = [
+        item.path, item.model, item.status_code, item.request_id, item.error, item.account_alias,
+        switchText, bindingSearchText(item.binding)
+      ]
         .filter((value) => value !== null && value !== undefined)
         .join(" ")
         .toLowerCase();
@@ -2124,6 +2128,7 @@ export function App() {
                   const item = filteredLogs[virtualItem.index];
                   const isSelected = selectedLogId === item.id;
                   const switchText = formatAccountSwitch(item, logAccounts);
+                  const badge = item.binding?.rebuilt ? rebuildLabel : switchText;
                   return (
                     <div
                       className={`virtual-log-item${isSelected ? " selected" : ""}`}
@@ -2143,9 +2148,9 @@ export function App() {
                         tabIndex={0}
                       >
                         <div role="cell" className="log-timestamp">{formatLogTimestamp(item.timestamp)}</div>
-                        <div role="cell" className="log-text" title={switchText || item.path}>
+                        <div role="cell" className="log-text" title={badge || item.path}>
                           {item.path}
-                          {switchText && <span className="log-switch" aria-label={switchText}>换号</span>}
+                          {badge && <span className="log-switch" aria-label={badge}>{item.binding?.rebuilt ? "重建" : "换号"}</span>}
                         </div>
                         <div role="cell" className="log-text" title={item.model || undefined}>{item.model || "-"}</div>
                         <div role="cell">
@@ -2925,6 +2930,8 @@ export function App() {
                   <div className="request-detail-wide"><span>Request ID</span><strong>{selectedLog.request_id || "-"}</strong></div>
                 </div>
               </section>
+
+              {selectedLog.binding && <BindingDetails info={selectedLog.binding} />}
 
               <section className="request-detail-section">
                 <h3>Tokens</h3>

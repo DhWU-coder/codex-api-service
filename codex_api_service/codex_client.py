@@ -78,6 +78,8 @@ class CodexClient:
         # 账号池可监听每次 HTTP 尝试，单独使用客户端时无需收集额度。
         self.on_attempt: Callable[[], None] | None = None
         self.on_quota: Callable[[RequestQuota, str], None] | None = None
+        # 聚合时上游可能只在逐项事件中提供推理标识，不能依赖最终的 output 列表。
+        self.on_output_item: Callable[[object], None] | None = None
 
     async def create_response(self, payload: dict[str, Any]) -> dict[str, Any]:
         """发送请求并聚合 Codex SSE 为完整响应。"""
@@ -91,6 +93,8 @@ class CodexClient:
             event_error = codex_event_error(event)
             if event_error is not None:
                 raise event_error
+            if self.on_output_item and event.get("type") in ("response.output_item.added", "response.output_item.done"):
+                self.on_output_item(event.get("item"))
             if event.get("type") == "response.output_text.delta" and isinstance(event.get("delta"), str):
                 text_deltas.append(event["delta"])
             if event.get("type") == "response.output_item.done" and isinstance(event.get("item"), dict):

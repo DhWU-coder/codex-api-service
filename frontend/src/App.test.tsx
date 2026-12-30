@@ -1464,6 +1464,7 @@ describe("App theme mode", () => {
     expect(await screen.findByText("标准")).toBeTruthy();
     expect(within(dialog).getByText("owner@example.com")).toBeTruthy();
     expect(within(dialog).queryByText("账号额度")).toBeNull();
+    expect(within(dialog).queryByText("绑定诊断")).toBeNull();
     expect(await screen.findByText("本机（127.0.0.1）")).toBeTruthy();
     expect(screen.queryByText("request id")).toBeNull();
 
@@ -1486,6 +1487,71 @@ describe("App theme mode", () => {
     const drawer = within(await screen.findByRole("dialog", { name: "请求详情" }));
     expect(drawer.getByText("自动换号")).toBeTruthy();
     expect(drawer.getByText(reason)).toBeTruthy();
+  });
+
+  it("仅成功重建显示标记，查无记录要明确说明证据不足", async () => {
+    // 和早期无诊断的日志一起搜索时，只显示有重建证据的请求。
+    requestLogsResponse = [requestLogItems[0], {
+      ...requestLogItems[1],
+      binding: {
+        previous: "none", input_keys: 2, matched: 0, expired: 0, failed_keys: 0, lookup: "missing", blocked: null,
+        output_reasoning: true, output_keys: 2, has_response_id: true, write: "saved", rebuilt: true
+      }
+    }];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    expect(await screen.findByTitle("绑定缺失，自动重建")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("搜索日志"), { target: { value: "自动重建" } });
+    expect(screen.queryByText("/v1/chat/completions")).toBeNull();
+    fireEvent.click(screen.getByText("重建"));
+    const drawer = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    expect(drawer.getByText("绑定诊断")).toBeTruthy();
+    expect(drawer.getByText("命中 0/2 · 已过期 0 · 无记录 2")).toBeTruthy();
+    expect(drawer.getByText(/证据不足/)).toBeTruthy();
+    expect(drawer.getByText("有 · 2 个索引")).toBeTruthy();
+    expect(drawer.getByText("已写入")).toBeTruthy();
+  });
+
+  it("绑定过期但工具历史不完整时显示拦截原因，未完成输出保留未知状态", async () => {
+    // 在选账号前返回的错误也要显示输入证据。
+    requestLogsResponse = [{
+      ...requestLogItems[1], status_code: 409, account_key: null, account_alias: null,
+      binding: {
+        previous: "expired", input_keys: 1, matched: 0, expired: 1, failed_keys: 0, lookup: "missing", blocked: "tools",
+        output_reasoning: null, output_keys: 0, has_response_id: null, write: "not_completed", rebuilt: false
+      }
+    }];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    fireEvent.change(await screen.findByPlaceholderText("搜索日志"), { target: { value: "过期" } });
+    fireEvent.click(await screen.findByText("/v1/responses"));
+    const drawer = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    expect(drawer.getByText("已过期")).toBeTruthy();
+    expect(drawer.getByText("工具调用与结果未完整配对")).toBeTruthy();
+    expect(drawer.getByText("响应未完成，未写入")).toBeTruthy();
+    expect(drawer.queryByText(/证据不足/)).toBeNull();
+    expect(screen.queryByText("重建")).toBeNull();
+  });
+
+  it("搜索写入失败能找到此前失败标识的回放，不与本轮写入混淆", async () => {
+    // 输入关联的写入失败来自上一轮，本轮重建可能已经成功。
+    requestLogsResponse = [requestLogItems[0], {
+      ...requestLogItems[1],
+      binding: {
+        previous: "write_failed", input_keys: 1, matched: 0, expired: 0, failed_keys: 1, lookup: "missing",
+        blocked: null, output_reasoning: false, output_keys: 0, has_response_id: true, write: "saved", rebuilt: true
+      }
+    }];
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "请求日志" }));
+    fireEvent.change(await screen.findByPlaceholderText("搜索日志"), { target: { value: "写入失败" } });
+    fireEvent.click(await screen.findByText("重建"));
+    const drawer = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    expect(drawer.getByText("曾写入失败")).toBeTruthy();
+    expect(drawer.getByText(/曾写入失败 1/)).toBeTruthy();
+    expect(drawer.getByText("已写入")).toBeTruthy();
+    expect(drawer.queryByText(/证据不足/)).toBeNull();
+    expect(screen.queryByText("/v1/chat/completions")).toBeNull();
   });
 
   it("分开展示额度余量、观测变化和估算，缺少 5h 时保留周额度的位置", async () => {

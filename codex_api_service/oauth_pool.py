@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing
@@ -16,12 +17,13 @@ from weakref import WeakValueDictionary
 
 from .account_models import AccountModels, fetch_account_models
 from .auth import OAuthLoginRequired, credentials_expired_or_near
+from .binding_diagnostics import BindingDiagnostics
 from .codex_client import CodexClient, CodexHTTPStatusError, _codex_client_version
 from .codex_usage import (
     CodexUsageAuthError, CodexUsageSession, fetch_codex_usage_snapshot, merge_request_quota, usage_failure_reason,
 )
 from .config import AppConfig
-from .continuation import QuotaExhausted, continuation_payload
+from .continuation import IncompleteHistory, QuotaExhausted, continuation_payload
 from .log_cleanup import purge_account_logs
 from .model_catalog import ModelCatalogEntry, ModelCatalogSnapshot
 from .oauth_accounts import OAuthAccountRecord, OAuthAccountStore
@@ -83,6 +85,21 @@ class AccountRuntime:
         return self.next_refresh_at > 0 and now > self.next_refresh_at + 30
 
 
+@dataclass
+class RequestBinding:
+    """请求内的临时输出索引不进入诊断，也不跨账号重试复用。"""
+
+    info: BindingDiagnostics = field(default_factory=BindingDiagnostics)
+    output_keys: set[str] = field(default_factory=set, repr=False)
+
+    def observe(self, item: object) -> None:
+        """合并逐项事件和完整输出，ID 与密文可能分开到达。"""
+        if isinstance(item, dict) and item.get("type") == "reasoning":
+            self.info.output_reasoning = True
+            self.output_keys.update(reasoning_keys([item]))
+            self.info.output_keys = len(self.output_keys)
+
+
 class OAuthAccountPool:
     """按额度权重选择隔离的 OAuth 客户端执行请求。"""
 
@@ -101,7 +118,7 @@ class OAuthAccountPool:
         self.runtimes: dict[str, AccountRuntime] = {}
         self._deleting: set[str] = set()
         self._initialize_lock = asyncio.Lock()
-        # 仅换号期间互斥。没有持有者和等待者时释放锁，普通请求仍可并发。
+        # 仅换号和首次重建期间互斥。没有持有者和等待者时释放锁，普通请求仍可并发。
         self._switch_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._initialized = False
         self._background_task: asyncio.Task[None] | None = None
@@ -114,6 +131,11 @@ class OAuthAccountPool:
         self._request_account: ContextVar[dict[str, str | RequestQuota] | None] = ContextVar(
             f"oauth_request_account_{id(self)}",
             default=None,
+        )
+
+        # 查不到绑定的 409 发生在选账号之前，诊断必须与账号快照分开。
+        self._request_binding: ContextVar[RequestBinding | None] = ContextVar(
+            f"oauth_request_binding_{id(self)}", default=None,
         )
 
     async def ensure_initialized(self) -> None:
@@ -345,25 +367,50 @@ class OAuthAccountPool:
     ) -> AsyncIterator[dict[str, Any]]:
         """流式和聚合请求共用调度、额度检查、接续与完成登记。"""
         self._request_account.set(None)
+        binding = RequestBinding()
+        self._request_binding.set(binding)
         await self.ensure_initialized()
         self._rebuild_runtimes()
         async with AsyncExitStack() as stack:
-            attempts = self._attempt_responses(payload, stream=stream, stack=stack)
+            attempts = self._attempt_responses(payload, stream=stream, stack=stack, binding=binding)
             async with aclosing(attempts):
-                async for event in attempts:
-                    yield event
+                try:
+                    async for event in attempts:
+                        yield event
+                except IncompleteHistory as error:
+                    binding.info.blocked = error.reason
+                    raise
+
+    async def _lock_continuation(self, stack: AsyncExitStack, context: ResponseBinding) -> None:
+        """换号与重建使用相同的等待上限，按固定顺序加锁，等待时不占调度槽。"""
+        refs = {context.route_id} if context.route_id else context.response_refs
+        try:
+            async with asyncio.timeout(self.scheduler.queue_timeout_seconds):
+                for ref in sorted(refs):
+                    lock = self._switch_locks.setdefault(ref, asyncio.Lock())
+                    await stack.enter_async_context(lock)
+        except TimeoutError as error:
+            raise QueueWaitTimeout("等待同一会话接续超时，请稍后重试") from error
 
     async def _attempt_responses(
-        self, payload: dict[str, Any], *, stream: bool, stack: AsyncExitStack,
+        self, payload: dict[str, Any], *, stream: bool, stack: AsyncExitStack, binding: RequestBinding,
     ) -> AsyncIterator[dict[str, Any]]:
-        """仅在确认耗尽后获取接续锁，等待期间不占用调度槽。"""
+        """先校验历史再尝试接续，只有已完成的响应才能改变绑定。"""
         previous = payload.get("previous_response_id")
         item_keys = reasoning_keys(payload.get("input"), include_references=True)
-        context = self.bindings.resolve(previous, item_keys)
-        bound = context.account_key if context else None
-        model = payload.get("model")
+        context = self.bindings.resolve(previous, item_keys, binding.info)
         original = self._upstream_payload(payload)
         upstream = original
+        if context and context.account_key is None:
+            # 先拒绝只有增量的请求。并发重建成功后，等待者复用已选目标。
+            upstream = continuation_payload(original, context, switching=True)
+            await self._lock_continuation(stack, context)
+            context = self.bindings.resolve(previous, item_keys, binding.info)
+            if context and context.account_key is not None:
+                await stack.aclose()
+                upstream = original
+        bound = context.account_key if context else None
+        model = payload.get("model")
         if context and context.needs_replay(item_keys):
             # 只携带当前账号的推理项时走普通续接，允许使用本账号的新文件或新工具。
             upstream = continuation_payload(original, context, switching=False)
@@ -373,17 +420,9 @@ class OAuthAccountPool:
         while bound is not None or bool(self._available_keys() - attempted):
             if switch_reason and bound and context:
                 # 同一会话的并行请求可能同时发现额度耗尽，先等在途接续完成再复查目标。
-                refs = {context.route_id} if context.route_id else context.response_refs
-                try:
-                    # 与调度器使用相同的等待上限。统一加锁顺序，部分历史重叠时也不会互相等待。
-                    async with asyncio.timeout(self.scheduler.queue_timeout_seconds):
-                        for ref in sorted(refs):
-                            lock = self._switch_locks.setdefault(ref, asyncio.Lock())
-                            await stack.enter_async_context(lock)
-                except TimeoutError as error:
-                    raise QueueWaitTimeout("等待同一会话切换账号超时，请稍后重试") from error
-                current = self.bindings.resolve(previous, item_keys)
-                if not current:
+                await self._lock_continuation(stack, context)
+                current = self.bindings.resolve(previous, item_keys, binding.info)
+                if not current or current.account_key is None:
                     raise BoundAccountUnavailable("会话绑定已过期，请发起新会话")
                 if current.account_key != bound:
                     # 路由已由并发请求更新，不再持有旧锁；新目标也可能刚好耗尽。
@@ -413,18 +452,17 @@ class OAuthAccountPool:
             try:
                 if not stream:
                     response = await self._create_with_authorizations(runtime, upstream)
-                    self._remember_response(response, runtime, upstream, context, switch_reason)
+                    self._remember_response(response, runtime, upstream, context, switch_reason, binding)
                     yield response
                     return
                 # 中途失败的流只丢弃本次收集的摘要，不能改变任何已有绑定。
-                output_keys: set[str] = set()
                 async for event in self._stream_with_authorizations(runtime, upstream):
                     emitted = True
                     if event.get("type") in ("response.output_item.added", "response.output_item.done"):
-                        output_keys.update(reasoning_keys([event.get("item")]))
+                        binding.observe(event.get("item"))
                     response = event.get("response")
                     if event.get("type") == "response.completed" and isinstance(response, dict):
-                        self._remember_response(response, runtime, upstream, context, switch_reason, item_keys=output_keys)
+                        self._remember_response(response, runtime, upstream, context, switch_reason, binding)
                     yield event
                 return
             except (ModelNotSupported, ModelCatalogUnavailable) as error:
@@ -453,7 +491,7 @@ class OAuthAccountPool:
                     raise self._bound_auth_error() from error
                 if emitted:
                     raise
-                if context and error.status_code == 429:
+                if context and context.account_key and error.status_code == 429:
                     reason = self._quota_reason(lease.account_key, error)
                     if not reason:
                         raise
@@ -537,6 +575,17 @@ class OAuthAccountPool:
         """返回当前请求最后一次实际选中账户的安全元数据。"""
         metadata = self._request_account.get()
         return dict(metadata) if metadata is not None else None
+
+    def request_binding_diagnostics(self) -> BindingDiagnostics | None:
+        """只返回可持久化的统计和结果，避免后续事件影响已写入的快照。"""
+        binding = self._request_binding.get()
+        return binding.info.model_copy() if binding else None
+
+    def _observe_output_item(self, item: object) -> None:
+        """聚合响应使用与流式请求相同的逐项记录规则。"""
+        binding = self._request_binding.get()
+        if binding:
+            binding.observe(item)
 
     async def sync_global(self) -> OAuthAccountRecord | None:
         """强制同步全局 Codex 登录并刷新运行账号集合。"""
@@ -828,6 +877,7 @@ class OAuthAccountPool:
             runtime = self.runtimes[key]
             runtime.client.on_attempt = partial(self._start_quota_attempt, runtime)
             runtime.client.on_quota = partial(self._observe_quota, runtime)
+            runtime.client.on_output_item = self._observe_output_item
             self._check_account_credentials(self.runtimes[key])
         self._update_scheduler()
 
@@ -979,19 +1029,39 @@ class OAuthAccountPool:
 
     def _remember_response(
         self, response: dict[str, Any], runtime: AccountRuntime, payload: dict[str, Any],
-        context: ResponseBinding | None, switch_reason: str | None, *, item_keys: set[str] | None = None,
+        context: ResponseBinding | None, switch_reason: str | None, binding: RequestBinding,
     ) -> None:
         """只绑定上游完成的输出，额度估算仅写入当前请求日志。"""
-        response_id = response.get("id")
+        info = binding.info
+        output = response.get("output")
+        if isinstance(output, list):
+            for item in output:
+                binding.observe(item)
         if response.get("status") in (None, "completed"):
-            keys = reasoning_keys(response.get("output"))
-            if item_keys:
-                keys.update(item_keys)
-            self.bindings.bind(
-                response_id if isinstance(response_id, str) else None, runtime.record.key, item_keys=keys,
-                context=context,
-            )
-            if context and switch_reason:
+            response_id = response.get("id")
+            if not isinstance(response_id, str) or not response_id:
+                response_id = None
+            info.has_response_id = response_id is not None
+            info.output_reasoning = bool(info.output_reasoning)
+            has_output_key = info.has_response_id or bool(binding.output_keys)
+            moves_route = context is not None and context.account_key != runtime.record.key
+            if not has_output_key and not moves_route:
+                info.write = "no_keys"
+            else:
+                try:
+                    self.bindings.bind(
+                        response_id, runtime.record.key,
+                        item_keys=binding.output_keys, context=context,
+                    )
+                except sqlite3.Error:
+                    # 已生成结果不能重试，避免重复执行工具。只记录失败事实，不回显数据库异常。
+                    info.write = "failed"
+                    self.bindings.note_failed_write(response_id, binding.output_keys)
+                    logger.warning("响应已完成，但会话绑定写入失败")
+                else:
+                    info.write = "saved" if has_output_key else "route_only"
+                    info.rebuilt = context is not None and context.account_key is None
+            if context and switch_reason and info.write in ("saved", "route_only"):
                 # 记录在最终成功请求上，保留目标账号的额度和 Tokens，失败尝试不被计为成功切换。
                 self._request_account.set({
                     **(self._request_account.get() or {}),

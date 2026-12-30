@@ -127,3 +127,61 @@ def test_binding_schema_upgrades_existing_records(tmp_path: Path) -> None:
         assert store.resolve(None, keys).account_key == "b"
     finally:
         store.close()
+
+
+def test_rebuilt_route_survives_restart_without_claiming_original_ownership(tmp_path: Path) -> None:
+    """重建只记录接续关系，重启、换号后仍过滤旧项，过期后重新要求可见历史。"""
+    path = tmp_path / "state.sqlite3"
+    now = [100.0]
+    old = reasoning_keys([{"type": "reasoning", "id": "rs_missing", "encrypted_content": "opaque_missing"}])
+    other = reasoning_keys([{"type": "reasoning", "id": "rs_other"}])
+    store = ResponseBindingStore(path, ttl_seconds=30, clock=lambda: now[0])
+    store.bind("resp_new", "a", item_keys=other, context=store.resolve("resp_missing", old))
+    store.close()
+
+    reopened = ResponseBindingStore(path, ttl_seconds=30, clock=lambda: now[0])
+    try:
+        assert reopened.lookup("resp_missing") is None and not reopened.lookup_reasoning(old)
+        assert reopened.resolve("resp_missing", set()).needs_replay(set())
+        for key in old:
+            assert reopened.resolve(None, {key}).account_key == "a"
+        context = reopened.resolve("resp_new", old | other)
+        assert context.needs_replay(old | other)
+        assert not reopened.resolve("resp_new", other).needs_replay(other)
+        reopened.bind("resp_final", "b", context=context)
+        assert reopened.resolve("resp_missing", old).account_key == "b"
+        assert reopened.lookup_reasoning(other) == {"a"}
+        now[0] = 130
+        assert reopened.resolve("resp_missing", old).account_key is None
+    finally:
+        reopened.close()
+    assert all(raw not in path.read_bytes() for raw in (b"rs_missing", b"opaque_missing", b"resp_missing"))
+
+
+def test_failed_write_evidence_is_temporary_and_never_routes(tmp_path: Path) -> None:
+    """写入故障证据只保留在内存中，成功补写、超时或重启后不再报告。"""
+    from codex_api_service.binding_diagnostics import BindingDiagnostics
+
+    path = tmp_path / "state.sqlite3"
+    now = [100.0]
+    store = ResponseBindingStore(path, ttl_seconds=30, clock=lambda: now[0])
+    keys = reasoning_keys([{"type": "reasoning", "id": "rs_failed"}])
+    info = BindingDiagnostics()
+    store.note_failed_write("resp_failed", keys)
+    assert store.resolve("resp_failed", keys, info).account_key is None
+    assert info.previous == "write_failed" and info.failed_keys == 1
+    store.bind("resp_failed", "a", item_keys=keys)
+    assert store.resolve("resp_failed", keys, info).account_key == "a"
+    assert info.previous == "hit" and info.failed_keys == 0
+    store.note_failed_write("resp_lost", set())
+    now[0] += 30
+    store.resolve("resp_lost", set(), info)
+    assert info.previous == "missing"
+    store.note_failed_write("resp_other", set())
+    store.close()
+    reopened = ResponseBindingStore(path, clock=lambda: now[0])
+    try:
+        reopened.resolve("resp_other", set(), info)
+        assert info.previous == "missing"
+    finally:
+        reopened.close()

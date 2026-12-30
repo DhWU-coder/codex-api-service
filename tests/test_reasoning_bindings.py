@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 
 import httpx
@@ -98,7 +99,8 @@ async def test_follow_up_uses_output_account_without_changing_rotation(service, 
 
 
 @pytest.mark.asyncio
-async def test_stream_with_split_identifiers_without_response_id(service) -> None:
+@pytest.mark.parametrize("stream", [False, True])
+async def test_stream_with_split_identifiers_without_response_id(service, stream: bool) -> None:
     """流中只有 added 带 ID、done 带密文，即使最终响应缺少 ID 也能按任一字段续接。"""
     client, _, sent, replies = service
     by_id = {"type": "reasoning", "id": "rs_split"}
@@ -108,8 +110,11 @@ async def test_stream_with_split_identifiers_without_response_id(service) -> Non
         {"type": "response.output_item.done", "item": by_content},
         {"type": "response.completed", "response": {"status": "completed"}},
     ))
-    first = await client.post("/v1/responses", json={"input": "开始", "stream": True})
-    assert "response.completed" in first.text
+    first = await client.post("/v1/responses", json={"input": "开始", "stream": stream})
+    assert first.status_code == 200
+    info = (await client.get("/admin/requests")).json()["items"][0]["binding"]
+    assert info["output_reasoning"] and info["output_keys"] == 2
+    assert not info["has_response_id"] and info["write"] == "saved"
     for field in (by_id, by_content):
         assert (await client.post("/v1/responses", json={"input": [field]})).status_code == 200
     assert len(sent) == 3 and len({name for name, _ in sent}) == 1
@@ -159,6 +164,11 @@ async def test_conflicting_or_missing_bindings_fail_before_dispatch(service) -> 
         assert (await client.post("/v1/responses", json=payload)).status_code == 200
         assert sent[-1][0] == sent[0][0] and "previous_response_id" not in sent[-1][1]
     assert not pool.bindings.lookup_reasoning(reasoning_keys([old]))
+    logs = (await client.get("/admin/requests")).json()["items"]
+    assert logs[0]["binding"]["matched"] == 2 and logs[0]["binding"]["input_keys"] == 4
+    assert {row["binding"]["lookup"] for row in logs if row["status_code"] == 409} == {
+        "conflict", "previous_unresolved", "missing",
+    }
 
 
 @pytest.mark.asyncio
@@ -380,11 +390,13 @@ async def test_second_move_and_failed_stream_preserve_session(service) -> None:
 
 
 @pytest.mark.asyncio
-async def test_parallel_followups_wait_for_one_switch(service, monkeypatch) -> None:
-    """同时续接同一会话时只让一个请求选账号，等待者不占槽，完成后复用结果。"""
+@pytest.mark.parametrize("missing", [False, True])
+async def test_parallel_followups_wait_for_one_switch(service, monkeypatch, missing: bool) -> None:
+    """并行重建或换号只让一个请求选账号，等待者不占槽，完成后复用结果。"""
     client, pool, sent, _ = service
-    source, second = bind_first(pool)
-    set_quota(pool, source, week=0)
+    if not missing:
+        source, second = bind_first(pool)
+        set_quota(pool, source, week=0)
     third = await pool.store.import_credentials(
         CodexCredentials("c", "fake-refresh", 4_102_444_800_000, "account-c"), source="web-oauth",
     )
@@ -400,7 +412,10 @@ async def test_parallel_followups_wait_for_one_switch(service, monkeypatch) -> N
         return await create(runtime, payload)
 
     monkeypatch.setattr(pool, "_create_with_authorizations", pause)
-    first = asyncio.create_task(client.post("/v1/responses", json={"input": conversation()}))
+    data = {"input": conversation()}
+    if missing:
+        data["previous_response_id"] = "resp_start"
+    first = asyncio.create_task(client.post("/v1/responses", json=data))
     await asyncio.wait_for(started.wait(), timeout=2)
     follow = asyncio.create_task(client.post("/v1/responses", json={
         "input": conversation(), "previous_response_id": "resp_start",
@@ -414,8 +429,14 @@ async def test_parallel_followups_wait_for_one_switch(service, monkeypatch) -> N
     assert all(r.status_code == 200 for r in results)
     assert len(sent) == 2 and sent[0][0] == sent[1][0]
     logs = (await client.get("/admin/requests")).json()["items"]
-    assert sum("switched_from" in row for row in logs) == 1
-    assert logs[0]["account_key"] == logs[1]["account_key"] in {second, third.key}
+    assert logs[0]["account_key"] == logs[1]["account_key"]
+    if missing:
+        assert sum(row["binding"]["rebuilt"] for row in logs) == 1
+        assert {row["binding"]["lookup"] for row in logs} == {"missing", "route"}
+        assert all("opaque_start" not in str(body) for _, body in sent)
+    else:
+        assert sum("switched_from" in row for row in logs) == 1
+        assert logs[0]["account_key"] in {second, third.key}
     assert pool.scheduler.active_snapshot()[0] == 0
 
 
@@ -433,3 +454,198 @@ async def test_switch_checks_model_and_excludes_expired_reading(service) -> None
     result = await client.post("/v1/responses", json={"input": conversation()})
     assert result.status_code == 400 and result.json()["error"]["code"] == "model_not_found"
     assert not sent and pool.bindings.resolve("resp_start", set()).account_key == source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_missing_binding_rebuild_and_followup(service, tmp_path, stream: bool) -> None:
+    """未知推理只用于查找接续目标，永远不归到重建后的账号。"""
+    client, pool, sent, replies = service
+    output = reasoning("fresh")
+    replies.append(httpx.Response(200, json={"id": "resp_fresh", "output": [output]}))
+    data = {
+        "input": conversation(), "stream": stream, "previous_response_id": "resp_unknown",
+        "instructions": "保留请求指令", "reasoning": {"effort": "high"},
+    }
+    result = await client.post("/v1/responses", json=data)
+    assert result.status_code == 200 and "error" not in result.text
+    name, body = sent[0]
+    assert "previous_response_id" not in body and body["instructions"] == "保留请求指令"
+    assert body["model"] == "test" and body["reasoning"]["effort"] == "high"
+    assert all("id" not in item and item.get("type") != "reasoning" for item in body["input"])
+    assert [item["call_id"] for item in body["input"] if "call_id" in item] == [
+        "call_1", "call_2", "call_2", "call_1",
+    ]
+    row = (await client.get("/admin/requests")).json()["items"][0]
+    assert "switched_from" not in row and row["account_key"] == pool.bindings.lookup("resp_fresh")
+    assert row["binding"] == {
+        "previous": "missing", "input_keys": 2, "matched": 0, "expired": 0, "failed_keys": 0, "lookup": "missing",
+        "blocked": None, "output_reasoning": True, "output_keys": 2, "has_response_id": True,
+        "write": "saved", "rebuilt": True,
+    }
+    assert not pool.bindings.lookup("resp_unknown")
+    assert not pool.bindings.lookup_reasoning(reasoning_keys(conversation()))
+    assert pool.bindings.lookup_reasoning(reasoning_keys([output])) == {row["account_key"]}
+    # 重放完整历史只转发新账号产生的推理，旧响应 ID 不能单独替代历史。
+    for payload in (
+        {"input": conversation()},
+        {"input": [*conversation(), output], "previous_response_id": "resp_fresh"},
+        {"input": [i for i in conversation() if i.get("type") != "reasoning"], "previous_response_id": "resp_unknown"},
+    ):
+        assert (await client.post("/v1/responses", json=payload)).status_code == 200
+        assert sent[-1][0] == name and "opaque_start" not in str(sent[-1])
+        assert (output in sent[-1][1]["input"]) == (output in payload["input"])
+        info = (await client.get("/admin/requests")).json()["items"][0]["binding"]
+        assert info["lookup"] == "route" and not info["rebuilt"]
+    short = await client.post("/v1/responses", json={"previous_response_id": "resp_unknown", "input": "继续"})
+    assert short.status_code == 409 and len(sent) == 4
+    # 日志沿用已有的请求 ID 字段，诊断不含任何原始标识或摘要。
+    persisted = (tmp_path / "logs" / "requests.jsonl").read_text()
+    for value in ("resp_unknown", "rs_start", "opaque_start", "rs_fresh", "opaque_fresh", "保留请求指令",
+                  "第一份结果", *reasoning_keys(conversation()), *reasoning_keys([output])):
+        assert value not in persisted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_missing_binding_block_reasons(service, stream: bool) -> None:
+    """选账号前的 409 也有诊断，不编造账号、输出和过期原因。"""
+    client, _, sent, _ = service
+    for history, reason in (
+        ("继续", "messages"),
+        ([reasoning("unknown"), {"role": "user", "content": "继续"}], "messages"),
+        ([{"role": "user", "content": " "}, {"role": "assistant", "content": "回复"}], "messages"),
+        (conversation()[:-2], "tools"),
+        ([*conversation(), {"type": "compaction", "encrypted_content": "private"}], "compaction"),
+        ([*conversation(), {"type": "item_reference", "id": "msg_private"}], "private_reference"),
+        ([*conversation()[:7], {**conversation()[7], "output": [{"file_id": "file_private"}]}], "private_reference"),
+        ([*conversation(), {"type": "private_item"}], "unsupported"),
+    ):
+        response = await client.post("/v1/responses", json={
+            "previous_response_id": "resp_missing", "input": history, "stream": stream,
+        })
+        assert "新会话" in response.text and "previous_response_account_unavailable" in response.text
+        row = (await client.get("/admin/requests")).json()["items"][0]
+        assert row["status_code"] == 409 and row["account_key"] is None
+        info = row["binding"]
+        assert info["lookup"] == "missing" and info["previous"] == "missing" and not info["expired"]
+        assert info["blocked"] == reason and not info["rebuilt"]
+        assert info["output_reasoning"] is None and info["write"] == "not_completed"
+    assert not sent
+
+
+@pytest.mark.asyncio
+async def test_expired_binding_and_cleanup_evidence(service) -> None:
+    """真实过期记录可定位原因，清理后不得误称过期或断言此前写入失败。"""
+    client, pool, sent, _ = service
+    pool.bindings.clock = lambda: 100
+    bind_first(pool)
+    pool.bindings.clock = lambda: 100 + pool.bindings.ttl_seconds
+    data = {"input": [reasoning("start")], "previous_response_id": "resp_start"}
+    for previous, count in (("expired", 2), ("missing", 0)):
+        result = await client.post("/v1/responses", json=data)
+        assert result.status_code == 409
+        info = (await client.get("/admin/requests")).json()["items"][0]["binding"]
+        assert info["previous"] == previous and info["expired"] == count and info["matched"] == 0
+        pool.bindings.cleanup()
+    assert not sent
+    # 单独提供已失效的上一轮响应 ID 时，完整历史也可重建。
+    data["input"] = [i for i in conversation() if i.get("type") != "reasoning"]
+    assert (await client.post("/v1/responses", json=data)).status_code == 200
+    assert (await client.get("/admin/requests")).json()["items"][0]["binding"]["rebuilt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_binding_write_error_does_not_repeat_or_publish_success(service, monkeypatch, stream: bool) -> None:
+    """写入故障不能重试已执行过的操作，失败原因只记录安全枚举。"""
+    client, pool, sent, _ = service
+
+    def fail(*args, **kwargs):
+        """模拟带敏感细节的存储故障。"""
+        raise sqlite3.OperationalError("private-database-data")
+
+    monkeypatch.setattr(pool.bindings, "bind", fail)
+    response = await client.post("/v1/responses", json={"input": conversation(), "stream": stream})
+    assert response.status_code == 200 and "resp_1" in response.text
+    row = (await client.get("/admin/requests")).json()["items"][0]
+    assert row["binding"]["write"] == "failed" and not row["binding"]["rebuilt"]
+    assert row["binding"]["output_reasoning"] and row["binding"]["output_keys"] == 2
+    assert len(sent) == 1 and "private-database-data" not in str(row)
+    assert pool.bindings.resolve(None, reasoning_keys(conversation())).account_key is None
+    # 用同一轮真实输出回查，不能把无关会话、历史输入或失败的输出归到某个账号。
+    follow = await client.post("/v1/responses", json={
+        "input": [reasoning(sent[0][0]), reasoning("unrelated")], "previous_response_id": "resp_1",
+    })
+    assert follow.status_code == 409 and len(sent) == 1
+    info = (await client.get("/admin/requests")).json()["items"][0]["binding"]
+    assert info["previous"] == "write_failed" and info["failed_keys"] == 2 and info["input_keys"] == 4
+    assert info["matched"] == 0 and info["lookup"] == "missing"
+    monkeypatch.setattr(pool.bindings, "_reasoning_rows", fail)
+    response = await client.post("/v1/responses", json={"input": conversation()})
+    row = (await client.get("/admin/requests")).json()["items"][0]
+    assert response.status_code == 500 and len(sent) == 1 and row["binding"]["lookup"] == "read_failed"
+    assert "private-database-data" not in str(row) + response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_binding_incomplete_stream_and_output_variants(service, stream: bool) -> None:
+    """区分中断时见过推理项、仅响应 ID、无标识推理和未提供任何标识。"""
+    client, pool, _, replies = service
+    replies.append(events({"type": "response.output_item.added", "item": reasoning("partial")}))
+    response = await client.post("/v1/responses", json={"input": conversation(), "stream": stream})
+    assert "error" in response.text
+    info = (await client.get("/admin/requests")).json()["items"][0]["binding"]
+    assert info["output_reasoning"] and info["write"] == "not_completed" and not info["rebuilt"]
+    assert pool.bindings.resolve(None, reasoning_keys(conversation())).account_key is None
+    for data, response, has_reasoning, write in (
+        ("测试", {"id": "resp_only", "output": []}, False, "saved"),
+        ("测试", {"output": [{"type": "reasoning"}]}, True, "no_keys"),
+        (conversation(), {"output": []}, False, "route_only"),
+    ):
+        replies.append(httpx.Response(200, json=response))
+        await client.post("/v1/responses", json={"input": data, "stream": stream})
+        info = (await client.get("/admin/requests")).json()["items"][0]["binding"]
+        assert info["output_reasoning"] is has_reasoning and info["output_keys"] == 0
+        assert info["has_response_id"] == ("id" in response) and info["write"] == write
+        assert info["rebuilt"] == (write == "route_only")
+
+
+@pytest.mark.asyncio
+async def test_rebuild_conflicts_and_disabled_account_never_reassign(service) -> None:
+    """可见历史不能覆盖已知冲突，停用重建目标后也不能偷偷再选账号。"""
+    client, pool, sent, _ = service
+    source, target = bind_first(pool)
+    pool.bindings.bind("resp_conflict", target, item_keys=reasoning_keys([reasoning("conflict")]))
+    for data in (
+        {"input": [*conversation(), reasoning("conflict")]},
+        {"input": conversation(), "previous_response_id": "resp_missing"},
+    ):
+        assert (await client.post("/v1/responses", json=data)).status_code == 409
+    history = [reasoning("unknown") if i.get("type") == "reasoning" else i for i in conversation()]
+    assert (await client.post("/v1/responses", json={"input": history})).status_code == 200
+    owner = pool.bindings.lookup("resp_1")
+    assert owner in (source, target)
+    await pool.store.update(owner, enabled=False)
+    assert (await client.post("/v1/responses", json={"input": history})).status_code == 409
+    assert len(sent) == 1
+
+
+def test_binding_diagnostics_ignore_unknown_and_invalid_log_fields(tmp_path) -> None:
+    """旧日志仍可读，拒绝把未知字段、类型不符或非法枚举透传给控制台。"""
+    from codex_api_service.request_log import RequestLogStore
+
+    path = tmp_path / "requests.jsonl"
+    row = {
+        "id": "request", "method": "POST", "path": "/v1/responses", "timestamp": "2026-12-30T00:00:00Z",
+        "status_code": 200, "duration_ms": 2,
+    }
+    info = {"lookup": "new", "write": "saved", "extra": "opaque_missing"}
+    path.write_text("".join(json.dumps({**row, **more}) + "\n" for more in (
+        {}, {"binding": info}, {"binding": {**info, "matched": "rs_secret"}},
+        {"binding": {**info, "write": "rs_other"}},
+    )))
+    logs = RequestLogStore(path=path).list_recent()
+    assert len(logs) == 4 and sum("binding" in log for log in logs) == 1
+    assert "rs_" not in str(logs) and "opaque_missing" not in str(logs)

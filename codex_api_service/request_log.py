@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
+from .binding_diagnostics import BindingDiagnostics
 from .log_cleanup import LOG_WRITE_LOCK
 from .request_quota import RequestQuota
 from .usage_log import extract_usage
@@ -54,6 +55,7 @@ class RequestLogEntry:
     switch_reason: str | None = None
     client_ip: str | None = None
     quota: RequestQuota | None = None
+    binding: BindingDiagnostics | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转换成 JSON 响应可序列化的 dict。"""
@@ -78,6 +80,7 @@ class RequestLogEntry:
                if self.switched_from and self.switch_reason else {}),
             "client_ip": self.client_ip,
             "quota": self.quota.model_dump(mode="json") if self.quota else None,
+            **({"binding": self.binding.model_dump(mode="json")} if self.binding else {}),
         }
 
 
@@ -127,6 +130,7 @@ class RequestLogStore:
         switch_reason: str | None = None,
         client_ip: str | None = None,
         quota: RequestQuota | None = None,
+        binding: BindingDiagnostics | None = None,
     ) -> RequestLogEntry:
         """追加一条请求元数据日志。"""
         # usage 统一映射到 codex-usage 的字段，方便前端直接显示。
@@ -152,6 +156,7 @@ class RequestLogStore:
             switch_reason=switch_reason,
             client_ip=client_ip,
             quota=quota,
+            binding=binding,
         )
         if self.path:
             self._append_persisted_entry(entry)
@@ -340,6 +345,7 @@ def _entry_from_dict(item: dict[str, Any]) -> RequestLogEntry | None:
             switch_reason=item["switch_reason"] if item.get("switch_reason") in ("5h", "Weekly", "quota") else None,
             client_ip=item["client_ip"] if isinstance(item.get("client_ip"), str) else None,
             quota=RequestQuota.from_log(item.get("quota")),
+            binding=BindingDiagnostics.from_log(item.get("binding")),
         )
     except (KeyError, TypeError, ValueError):
         return None

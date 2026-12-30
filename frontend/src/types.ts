@@ -254,6 +254,22 @@ export type RequestStatistics = {
   accounts: (LogAccount & { cycles: RequestCycle[] })[];
 };
 
+// 只传递诊断计数与结果，不向浏览器下发推理标识、密文或索引值。
+export type BindingDiagnostics = {
+  previous: "none" | "hit" | "missing" | "expired" | "write_failed" | "unchecked";
+  input_keys: number;
+  matched: number;
+  expired: number;
+  failed_keys: number;
+  lookup: "new" | "bound" | "route" | "missing" | "conflict" | "previous_unresolved" | "read_failed";
+  blocked: "messages" | "tools" | "private_reference" | "compaction" | "unsupported" | null;
+  output_reasoning: boolean | null;
+  output_keys: number;
+  has_response_id: boolean | null;
+  write: "not_completed" | "no_keys" | "route_only" | "saved" | "failed";
+  rebuilt: boolean;
+};
+
 // 请求日志列表中的单条元数据记录。
 export type RequestLogItem = {
   id: string;
@@ -277,4 +293,5 @@ export type RequestLogItem = {
   switch_reason?: "5h" | "Weekly" | "quota" | null;
   client_ip?: string | null;
   quota?: RequestQuota | null;
+  binding?: BindingDiagnostics;
 };

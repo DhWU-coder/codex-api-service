@@ -37,6 +37,7 @@ from .anthropic_compat import (
     codex_event_function_call,
 )
 from .auth import CodexAuth, credentials_expired_or_near
+from .binding_diagnostics import BindingDiagnostics
 from .codex_client import (
     CodexClient,
     CodexHTTPStatusError,
@@ -979,7 +980,7 @@ async def _stream_response(
             duration_ms=_duration_ms(started),
             error=f"{error_code}: {message}" if error_code else message,
             **request_metadata,
-            **_request_account_log_fields(client),
+            **_request_account_log_fields(client, path="/v1/responses"),
         )
         yield _stream_error_sse(
             message=message,
@@ -1092,7 +1093,7 @@ def _record_success(
     started: float, path: str, model: str, usage_model: str | None = None,
 ) -> None:
     """所有入口共用同一次账号快照，用量日志只附带账号键，保留上游实际模型名。"""
-    account_fields = _request_account_log_fields(client)
+    account_fields = _request_account_log_fields(client, path=path)
     key = account_fields.get("account_key")
     usage, request_id = response.get("usage"), _request_id(response)
     usage_logger.log(
@@ -1111,20 +1112,25 @@ def _request_id(response: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _request_account_log_fields(client: Any) -> dict[str, str | RequestQuota]:
-    """从账户感知客户端读取允许写入日志的安全账户字段。"""
-    metadata_getter = getattr(client, "request_account_metadata", None)
-    if not callable(metadata_getter):
-        return {}
+def _request_account_log_fields(
+    client: Any, *, path: str = "",
+) -> dict[str, str | RequestQuota | BindingDiagnostics]:
+    """响应链拦截可能没有选中账号，也应独立保留结构化诊断。"""
+    safe_fields: dict[str, str | RequestQuota | BindingDiagnostics] = {}
     try:
-        metadata = metadata_getter()
+        if path == "/v1/responses":
+            getter = getattr(client, "request_binding_diagnostics", None)
+            binding = getter() if callable(getter) else None
+            if isinstance(binding, BindingDiagnostics):
+                safe_fields["binding"] = binding
+        metadata_getter = getattr(client, "request_account_metadata", None)
+        metadata = metadata_getter() if callable(metadata_getter) else None
     except Exception:
         # 日志辅助信息不能反过来影响正常 API 响应。
-        return {}
+        return safe_fields
     if not isinstance(metadata, dict):
-        return {}
+        return safe_fields
 
-    safe_fields: dict[str, str | RequestQuota] = {}
     for field_name in ("account_key", "account_alias"):
         value = metadata.get(field_name)
         if isinstance(value, str) and value.strip():
@@ -1164,7 +1170,7 @@ def _raise_non_stream_error(
         duration_ms=_duration_ms(started),
         error=f"{error_code}: {message}" if error_code else message,
         **request_metadata,
-        **_request_account_log_fields(client),
+        **_request_account_log_fields(client, path=path),
     )
     raise HTTPException(
         status_code=status_code,

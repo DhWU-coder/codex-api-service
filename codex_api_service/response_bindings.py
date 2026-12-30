@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
+from .binding_diagnostics import BindingDiagnostics
 from .oauth_scheduler import BoundAccountUnavailable
 
 
@@ -18,7 +20,8 @@ from .oauth_scheduler import BoundAccountUnavailable
 class ResponseBinding:
     """原始归属用于判断哪些推理项可以回传，接续路由用于选择本轮账号。"""
 
-    account_key: str
+    # 只有全部来源都缺失、尚未成功重建时才没有目标账号。
+    account_key: str | None
     owners: dict[str, str]
     response_refs: set[str]
     route_id: str | None = None
@@ -26,7 +29,8 @@ class ResponseBinding:
     def needs_replay(self, item_keys: set[str]) -> bool:
         """回传旧响应 ID 或非当前账号的推理项时，仍需检查可见历史。"""
         return self.route_id is not None and (
-            any(key != self.account_key for key in self.owners.values())
+            any(ref.startswith("missing:") for ref in self.response_refs)
+            or any(key != self.account_key for key in self.owners.values())
             or not item_keys.issubset(self.owners)
         )
 
@@ -95,7 +99,7 @@ class ResponseBindingStore:
         self._connection.execute(
             "CREATE INDEX IF NOT EXISTS reasoning_expiry ON reasoning_bindings(expires_at)"
         )
-        # 仅发生过换号的会话需要额外路由，不能直接覆盖推理项的真实来源。
+        # 换号或绑定缺失后重建的会话需要额外路由，不能直接覆盖推理项的真实来源。
         self._connection.execute(
             """
             CREATE TABLE IF NOT EXISTS continuation_routes (
@@ -110,6 +114,18 @@ class ResponseBindingStore:
         self._connection.execute("CREATE INDEX IF NOT EXISTS continuation_expiry ON continuation_routes(expires_at)")
         self._connection.commit()
         self._next_reasoning_cleanup = 0.0
+        # 写入失败时数据库可能完全不可用。只在内存中短期保留有限个摘要，不能用于选账号。
+        self._failed_outputs: OrderedDict[str, float] = OrderedDict()
+
+    def note_failed_write(self, response_id: str | None, item_keys: set[str]) -> None:
+        """只标记本次完成的真实输出，不把历史输入或旧路由算作写入失败的输出。"""
+        expires_at = self.clock() + self.ttl_seconds
+        keys = item_keys | ({self._hash(response_id)} if response_id else set())
+        for key in keys:
+            self._failed_outputs[key] = expires_at
+            self._failed_outputs.move_to_end(key)
+            if len(self._failed_outputs) > 2048:
+                self._failed_outputs.popitem(last=False)
 
     def bind(
         self, response_id: str | None, account_key: str, *, item_keys: set[str] | None = None,
@@ -132,7 +148,7 @@ class ResponseBindingStore:
                     ((key, account_key, expires_at, response_hash) for key in item_keys),
                 )
             if context and (context.route_id or context.account_key != account_key):
-                # 仅用已登记过的历史引用和本次完成的输出建立关联，绝不从未知输入创建绑定。
+                # 未知输入只登记在独立的接续路由中，绝不从它推断密文归属。
                 route = context.route_id or uuid4().hex
                 refs = {response_hash} if response_id or item_keys else set()
                 if context.account_key != account_key:
@@ -151,49 +167,83 @@ class ResponseBindingStore:
                 self._connection.execute("DELETE FROM reasoning_bindings WHERE expires_at <= ?", (now,))
                 self._connection.execute("DELETE FROM continuation_routes WHERE expires_at <= ?", (now,))
                 self._next_reasoning_cleanup = now + 3600
+        # 提交成功后再清除同标识的失败证据，事务回滚时仍可排查。
+        if self._failed_outputs:
+            self._failed_outputs.pop(response_hash, None)
+            for key in item_keys or ():
+                self._failed_outputs.pop(key, None)
 
-    def _reasoning_rows(self, item_keys: set[str]) -> list[tuple[str, str, str]]:
-        """逐项保留有效归属，长对话分批以避免超出 SQLite 参数数量限制。"""
+    def _reasoning_rows(self, item_keys: set[str]) -> list[tuple[str, str, str, float]]:
+        """保留尚未清理的过期证据，长对话分批以避免超出 SQLite 参数数量限制。"""
         matches = []
-        now = self.clock()
         for batch in batched(item_keys, 500):
             placeholders = ",".join("?" for _ in batch)
             matches.extend(self._connection.execute(
-                "SELECT item_hash, account_key, COALESCE(response_hash, item_hash) FROM reasoning_bindings "
-                f"WHERE item_hash IN ({placeholders}) AND expires_at > ?",
-                (*batch, now),
+                "SELECT item_hash, account_key, COALESCE(response_hash, item_hash), expires_at "
+                f"FROM reasoning_bindings WHERE item_hash IN ({placeholders})", batch,
             ))
         return matches
 
     def lookup_reasoning(self, item_keys: set[str]) -> set[str]:
         """返回原始账号集合，接续不会改变密文的原始归属。"""
-        return {key for _, key, _ in self._reasoning_rows(item_keys)}
+        now = self.clock()
+        return {key for _, key, _, expiry in self._reasoning_rows(item_keys) if expiry > now}
 
-    def resolve(self, previous: object, item_keys: set[str]) -> ResponseBinding | None:
-        """合并显式响应链与推理项，只允许已成功接续的同一条链跨越原始账号。"""
-        rows = self._reasoning_rows(item_keys)
+    def resolve(
+        self, previous: object, item_keys: set[str], diagnostics: BindingDiagnostics | None = None,
+    ) -> ResponseBinding | None:
+        """区分无历史、缺失、过期与冲突。查询失败不能当成没有绑定。"""
+        info = diagnostics if diagnostics is not None else BindingDiagnostics()
+        info.input_keys = len(item_keys)
+        previous_ref = self._hash(previous) if isinstance(previous, str) and previous else None
+        info.previous = "unchecked" if previous_ref else "none"
+        if not previous_ref and not item_keys:
+            return None
+        try:
+            return self._resolve_refs(previous_ref, item_keys, info)
+        except sqlite3.Error as error:
+            info.lookup = "read_failed"
+            raise RuntimeError("读取会话绑定失败，请稍后重试") from error
+
+    def _resolve_refs(
+        self, previous_ref: str | None, item_keys: set[str], info: BindingDiagnostics,
+    ) -> ResponseBinding:
+        """先查真实来源，再查接续账号。旧标识即使能定位重建目标也不能获得真实归属。"""
+        now = self.clock()
+        records = self._reasoning_rows(item_keys)
+        rows = [(item, key, ref) for item, key, ref, expiry in records if expiry > now]
         owners = {item: key for item, key, _ in rows}
+        info.matched = len(owners)
+        expired = {item for item, _, _, expiry in records if expiry <= now} - owners.keys()
+        info.expired = len(expired)
+        info.failed_keys = sum(
+            self._failed_outputs.get(key, 0) > now for key in item_keys - owners.keys() - expired
+        )
         destinations = {ref: key for _, key, ref in rows}
+        missing = {"missing:" + item for item in item_keys - owners.keys()}
         conflict = "会话中混用了不同 OAuth 账号的历史记录，请只保留原账号的上下文或发起新会话"
         if len(owners) != len(rows) or any(destinations[ref] != key for _, key, ref in rows):
+            info.lookup = "conflict"
             raise BoundAccountUnavailable(conflict)
-        if isinstance(previous, str) and previous:
-            bound = self.lookup(previous)
-            if bound is None:
-                raise BoundAccountUnavailable("previous_response_id 的账号绑定不存在或已过期，请发起新会话")
-            ref = self._hash(previous)
-            if ref in destinations and destinations[ref] != bound:
-                raise BoundAccountUnavailable(conflict)
-            owners[ref] = bound
-            destinations[ref] = bound
-        if not destinations:
-            if item_keys:
-                raise BoundAccountUnavailable("推理项的账号绑定不存在或已过期，请使用原会话的 previous_response_id 或发起新会话")
-            return None
+
+        missing_previous = None
+        if previous_ref:
+            row = self._response_row(previous_ref)
+            if row and row[1] > now:
+                info.previous = "hit"
+                if previous_ref in destinations and destinations[previous_ref] != row[0]:
+                    info.lookup = "conflict"
+                    raise BoundAccountUnavailable(conflict)
+                owners[previous_ref] = destinations[previous_ref] = row[0]
+            else:
+                info.previous = "expired" if row else "missing"
+                if not row and self._failed_outputs.get(previous_ref, 0) > now:
+                    info.previous = "write_failed"
+                missing_previous = "missing:" + previous_ref
+                missing.add(missing_previous)
 
         routes = set()
-        now = self.clock()
-        for batch in batched(destinations, 500):
+        for batch in batched(destinations.keys() | missing, 500):
             placeholders = ",".join("?" for _ in batch)
             for ref, route, target in self._connection.execute(
                 f"SELECT ref_hash, route_id, account_key FROM continuation_routes "
@@ -202,16 +252,28 @@ class ResponseBindingStore:
                 routes.add(route)
                 destinations[ref] = target
         if len(routes) > 1 or len(set(destinations.values())) > 1:
+            info.lookup = "conflict"
             raise BoundAccountUnavailable(conflict)
+        if not destinations:
+            info.lookup = "missing"
+            return ResponseBinding(None, {}, missing)
+        if missing_previous and missing_previous not in destinations:
+            # 不用另一段已知历史替代无法确认的显式响应链。
+            info.lookup = "previous_unresolved"
+            raise BoundAccountUnavailable("无法确认 previous_response_id 与推理项属于同一会话，请检查历史或发起新会话")
+        info.lookup = "route" if routes else "bound"
         return ResponseBinding(next(iter(destinations.values())), owners, set(destinations), next(iter(routes), None))
+
+    def _response_row(self, key: str) -> tuple[str, float] | None:
+        """诊断查询保留过期时间，清理后只能报告无记录。"""
+        return self._connection.execute(
+            "SELECT account_key, expires_at FROM response_bindings WHERE response_hash = ?", (key,),
+        ).fetchone()
 
     def lookup(self, response_id: str) -> str | None:
         """读取未过期绑定，过期数据会立即清理。"""
         key = self._hash(response_id)
-        row = self._connection.execute(
-            "SELECT account_key, expires_at FROM response_bindings WHERE response_hash = ?",
-            (key,),
-        ).fetchone()
+        row = self._response_row(key)
         if row is None:
             return None
         if float(row[1]) <= self.clock():

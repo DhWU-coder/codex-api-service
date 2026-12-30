@@ -68,11 +68,25 @@ custom tool calls and results. The service drops prior encrypted reasoning items
 the model and reasoning settings, and updates the binding only after a completed response.
 Temporary rate limits, authentication failures and disabled accounts do not trigger this transfer.
 
+If all supplied bindings are missing or expired, the service can rebuild the conversation
+from visible history. Include a user message followed by an assistant reply or a complete
+tool exchange. The service removes old reasoning items before selecting an account.
+After completion, old identifiers only locate the continuation route. They never establish
+ownership of an earlier reasoning item.
+
 Missing history, unpaired tools, encrypted compaction, account-specific file references,
-unresolved bindings and conflicting histories prevent automatic continuation. A 409 error
+conflicting histories and an unresolved previous response alongside a known reasoning
+binding prevent automatic continuation. A 409 error
 explains the issue. If no account has quota, wait for a reset. Streams report errors via SSE.
 Search for **换号** in the request log to see the accounts and the reason for a successful
 switch. The completing account receives the request and token counts.
+
+Search for **自动重建** to find completed rebuilds. Open **绑定诊断** in a new Responses
+log entry to inspect matches, expiry evidence, blocked rebuilds, reasoning output and
+write results. IDs and encrypted content count as separate indexes. A failed write
+preserves the completed response. The process can recognize up to 2,048 failed output
+indexes in memory for up to 30 days or until restart. Missing records without evidence
+are marked **证据不足**. Diagnostics contain only counts, flags and fixed status values.
 
 ## Configuration
 
