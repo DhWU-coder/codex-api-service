@@ -159,7 +159,7 @@ export async function fetchOAuthAccounts(apiKey: string): Promise<OAuthAccountsS
   return (await response.json()) as OAuthAccountsSnapshot;
 }
 
-// 只有用户明确点击单个账号的刷新按钮时，才查询停用账号的额度。
+// 单独刷新账号额度，无需改变账号的启停状态。
 export async function refreshAccountQuota(apiKey: string, key: string): Promise<OAuthAccountsSnapshot> {
   const response = await fetch(`/admin/oauth/accounts/${encodeURIComponent(key)}/refresh`, {
     method: "POST",

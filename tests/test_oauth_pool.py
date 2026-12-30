@@ -1018,10 +1018,10 @@ async def test_snapshot_estimated_share_uses_custom_multiplier_and_keeps_unavail
 
 
 @pytest.mark.asyncio
-async def test_disabled_account_skips_startup_sync_and_timer_but_can_refresh_manually(
+async def test_disabled_account_refreshes_on_startup_sync_and_timer_without_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """停用账号即使正好是当前 CLI 账号，也只在单独手动刷新时发起一次额度查询。"""
+    """停用账号随启动、同步、定时任务更新额度，但不参与调度或产生启停记录。"""
     source = tmp_path / "login.json"
     config = AppConfig(
         project_root=tmp_path,
@@ -1048,30 +1048,42 @@ async def test_disabled_account_skips_startup_sync_and_timer_but_can_refresh_man
     monkeypatch.setattr(oauth_pool_module, "_codex_client_version", lambda: "test")
     monkeypatch.setattr(oauth_pool_module, "BACKGROUND_POLL_SECONDS", 0.005)
     try:
+        revision = pool.store.dispatch_revision
+        history = pool.store.activation_history(disabled.key)
         await pool.ensure_initialized()
-        assert disabled.key not in pool._refresh_tasks
-        await pool._refresh_tasks[active.key]
+        await asyncio.gather(pool._refresh_tasks[active.key], pool._refresh_tasks[disabled.key])
+        assert active_session.read_count == disabled_session.read_count == 1
+        for account in pool.snapshot()["accounts"]:
+            assert account["nextRefreshAt"] == account["lastSuccessfulRefreshAt"] + 300
+
         await pool.sync_global()
-        await pool.refresh_enabled_accounts()
-        # 强制下一轮定时任务识别文件变化，并等待它实际完成一次自动同步。
+        assert disabled_session.read_count == 2
+        # 修改当前 CLI 文件，确认后台同步不会受调度开关影响。
         source.write_bytes(source.read_bytes() + b" ")
         async with asyncio.timeout(1):
-            while pool.sync._signature != pool.sync._file_signature():
+            while disabled_session.read_count < 3:
                 await asyncio.sleep(0.005)
-        assert active_session.read_count >= 2
-        assert disabled.key not in pool._refresh_tasks
-        assert disabled_session.read_count == 0
-        assert await pool.refresh_account(disabled.key, manual=True) == usage_snapshot(60)
-        assert disabled_session.read_count == 1
+
+        # 在没有新同步的情况下单独触发到期检查，周额度偏低时缩短下次查询间隔。
+        disabled_session.usage = usage_snapshot(55)
+        disabled_session.usage["rateLimit"]["windows"].append({
+            "kind": "secondary", "label": "Weekly", "limitWindowSeconds": 604800,
+            "remainingPercent": 4, "resetAt": 4_102_444_800,
+        })
+        pool.runtimes[disabled.key].next_refresh_at = 0
+        async with asyncio.timeout(1):
+            while disabled_session.read_count < 4:
+                await asyncio.sleep(0.005)
         item = next(item for item in pool.snapshot()["accounts"] if item["key"] == disabled.key)
-        assert not item["enabled"] and item["weight"] == item["estimatedShare"] == item["nextRefreshAt"] == 0
-        # 已派发但尚未执行的后台任务也要重新检查最新的启停状态。
-        await pool.store.update(disabled.key, enabled=True)
-        pool._rebuild_runtimes()
-        assert pool.runtimes[disabled.key].next_refresh_at == 0
-        pending = pool._start_account_refresh(disabled.key)
-        await pool.store.update(disabled.key, enabled=False)
-        pool._rebuild_runtimes()
-        assert await pending is None and disabled_session.read_count == 1
+        assert item["nextRefreshAt"] == item["lastSuccessfulRefreshAt"] + 30
+        assert [w["remainingPercent"] for w in item["usage"]["rateLimit"]["windows"]] == [55, 4]
+        assert not item["enabled"] and item["weight"] == item["estimatedShare"] == 0
+
+        # 手动单账号查询仍可用，额度恢复后也不会自动启用。
+        disabled_session.usage = usage_snapshot(100)
+        assert await pool.refresh_account(disabled.key) == usage_snapshot(100)
+        assert pool._available_keys() == {active.key}
+        assert pool.store.dispatch_revision == revision
+        assert pool.store.activation_history(disabled.key) == history
     finally:
         await pool.close()

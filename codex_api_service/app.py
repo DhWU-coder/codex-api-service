@@ -589,7 +589,7 @@ def create_app(
         if account_pool is None:
             raise HTTPException(status_code=409, detail="Multi OAuth account pool is unavailable")
         await account_pool.ensure_initialized()
-        usage = await account_pool.refresh_account(account_key, manual=True)
+        usage = await account_pool.refresh_account(account_key)
         if usage is None and account_pool.store.get(account_key) is None:
             raise HTTPException(status_code=404, detail="OAuth account not found")
         return account_pool.snapshot()

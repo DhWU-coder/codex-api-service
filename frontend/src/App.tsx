@@ -732,12 +732,19 @@ function QuotaFreshness({ account, onRefresh }: {
   const updatedAt = account.lastSuccessfulRefreshAt || 0;
   const loginRequired = needsOAuthLogin(account.status);
   const failures = account.usageRefreshFailures ?? 0;
-  // 停用只保留上次成功快照，避免提示不存在的自动重试。
-  if (!account.enabled) {
-    return (
-      <p className="quota-freshness" role="status">
-        <span>自动刷新已暂停</span>
-        {updatedAt ? <span>上次更新 {formatResetTime(updatedAt)}</span> : null}
+  // 后台已成功读到新额度时，不再显示之前手动请求的网络错误。
+  useEffect(() => setError(""), [updatedAt, account.enabled]);
+  const stale = !loginRequired && account.usageStale && (updatedAt > 0 || failures > 0);
+  const retrying = !loginRequired && failures > 0 && !stale;
+  return (
+    <p className="quota-freshness" role="status">
+      <span>额度更新：{updatedAt ? formatResetTime(updatedAt) : "尚未成功刷新"}</span>
+      {retrying ? <strong className="quota-retry">刷新失败，自动重试中</strong> : null}
+      {stale ? <strong>{updatedAt ? "数据已过期" : "暂时无法获取额度"}</strong> : null}
+      {!loginRequired && failures > 0 ? <span>连续失败 {failures} 次</span> : null}
+      {account.lastError ? <span className={retrying ? "quota-retry" : "quota-error"}>{account.lastError}</span> : null}
+      {/* 停用账号与启用账号使用相同的更新提示，另保留单独刷新入口。 */}
+      {!account.enabled ? (
         <button type="button" className="quota-refresh-link" disabled={pending || account.usageRefreshing || loginRequired}
           onClick={async (event) => {
             event.stopPropagation();
@@ -751,20 +758,8 @@ function QuotaFreshness({ account, onRefresh }: {
               setPending(false);
             }
           }}>{pending || account.usageRefreshing ? "刷新中…" : "刷新额度"}</button>
-        {error || account.lastError ? <span className="quota-error">{error || account.lastError}</span> : null}
-      </p>
-    );
-  }
-  const stale = !loginRequired && account.usageStale && (updatedAt > 0 || failures > 0);
-  const retrying = !loginRequired && failures > 0 && !stale;
-  return (
-    <p className="quota-freshness" role="status">
-      <span>额度更新：{updatedAt ? formatResetTime(updatedAt) : "尚未成功刷新"}</span>
-      {retrying ? <strong className="quota-retry">刷新失败，自动重试中</strong> : null}
-      {stale ? <strong>{updatedAt ? "数据已过期" : "暂时无法获取额度"}</strong> : null}
-      {!loginRequired && failures > 0 ? <span>连续失败 {failures} 次</span> : null}
-      {account.lastError ? <span className={retrying ? "quota-retry" : "quota-error"}>{account.lastError}</span> : null}
-      {!loginRequired && !retrying && account.usageRefreshing ? <span>刷新中…</span> : null}
+      ) : !loginRequired && !retrying && account.usageRefreshing ? <span>刷新中…</span> : null}
+      {!account.enabled && error ? <span className="quota-error">{error}</span> : null}
     </p>
   );
 }
@@ -2957,7 +2952,7 @@ export function App() {
                   <Gauge size={28} />
                   <h3>暂无额度数据</h3>
                   <p>{selectedQuotaDetails.account?.enabled === false
-                    ? "自动刷新已暂停，可在账号卡片上点击“刷新额度”。"
+                    ? "可等待自动更新，或在账号卡片上点击“刷新额度”。"
                     : "关闭详情后可点击账号页的“刷新”，重新读取额度。"}</p>
                 </div>
               )}

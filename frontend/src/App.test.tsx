@@ -792,15 +792,16 @@ describe("App theme mode", () => {
       accounts: [{ ...first, enabled: false, usage: null, lastSuccessfulRefreshAt: 0, usageRefreshFailures: 1 }, second]
     };
     fireEvent.click(card.getByRole("button", { name: "停用" }));
-    expect(await card.findByText("自动刷新已暂停")).toBeTruthy();
+    expect(await card.findByText("刷新失败，自动重试中")).toBeTruthy();
     await act(async () => { finish(Response.json(initial)); });
     expect(card.getByText("已停用")).toBeTruthy();
-    expect(card.queryByText("刷新失败，自动重试中")).toBeNull();
+    expect(card.queryByText("自动刷新已暂停")).toBeNull();
     oauthAccountsRefreshResponse = {
       ...oauthAccountsResponse, accounts: [{ ...first, enabled: false }, second]
     };
     fireEvent.click(card.getByRole("button", { name: "刷新额度" }));
     expect(await card.findByRole("progressbar")).toBeTruthy();
+    expect(card.queryByText("刷新失败，自动重试中")).toBeNull();
     expect(card.getByRole("button", { name: "启用" })).toBeTruthy();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(capturedRequests).toContainEqual({ method: "POST", url: "/admin/oauth/accounts/account-a/refresh" });
@@ -813,8 +814,32 @@ describe("App theme mode", () => {
     expect(screen.getByText("客户端 IP 本机（127.0.0.1）")).toBeTruthy();
   });
 
+  it("停用账号通过轮询更新两种额度，保留停用状态", async () => {
+    // 模拟后台首次查询结束，控制台只读取快照，无需用户手动刷新。
+    const disabled = { ...oauthAccountsStatus.accounts[0], enabled: false, weight: 0, estimatedShare: 0 };
+    oauthAccountsResponse = {
+      ...oauthAccountsStatus, accounts: [{ ...disabled, usage: null, lastSuccessfulRefreshAt: 0 }]
+    };
+    const intervals = vi.spyOn(window, "setInterval");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "OAuth 账号" }));
+    expect(await screen.findByText("额度更新：尚未成功刷新")).toBeTruthy();
+    const poll = intervals.mock.calls.find(([, delay]) => delay === 15000)?.[0];
+    expect(typeof poll).toBe("function");
+    oauthAccountsResponse = { ...oauthAccountsStatus, accounts: [disabled] };
+    await act(async () => { if (typeof poll === "function") poll(); });
+    expect(screen.getByText("已停用")).toBeTruthy();
+    expect(screen.getByText(`额度更新：${new Date(1783814500 * 1000).toLocaleString()}`)).toBeTruthy();
+    expect(capturedRequests.some(({ url }) => url.endsWith("/refresh"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "账号 A" }));
+    const drawer = within(await screen.findByRole("dialog", { name: "额度详情" }));
+    expect(drawer.getByText("67%")).toBeTruthy();
+    expect(drawer.getByText("79%")).toBeTruthy();
+    expect(drawer.queryByText(/自动刷新已暂停/)).toBeNull();
+  });
+
   it("同名账号即使缺少额度快照也能按标识末六位区分", async () => {
-    // 停用账号重启后不会主动查询套餐，账号页和调度弹窗仍需区分相同邮箱。
+    // 重启后首次额度查询完成前，账号页和调度弹窗仍需区分相同邮箱。
     const first = { ...oauthAccountsStatus.accounts[0], key: "key-123456", usage: null, enabled: false };
     oauthAccountsResponse = {
       ...oauthAccountsStatus, accounts: [first, { ...first, key: "key-654321", enabled: true }]

@@ -152,9 +152,9 @@ class OAuthAccountPool:
             self._rebuild_runtimes()
             self._initialized = True
             self._background_task = asyncio.create_task(self._background_loop())
-            for key, runtime in self.runtimes.items():
-                if runtime.record.enabled:
-                    self._start_account_refresh(key)
+            # 启停只控制请求调度，启动时也为停用账号读取套餐和额度。
+            for key in self.runtimes:
+                self._start_account_refresh(key)
             self._start_due_models()
 
     async def close(self) -> None:
@@ -600,27 +600,27 @@ class OAuthAccountPool:
         """强制同步全局 Codex 登录并刷新运行账号集合。"""
         record = await self.sync.sync_once(force=True, manual=True)
         self._rebuild_runtimes()
-        if record is not None and record.enabled:
+        if record is not None:
             await self.refresh_account(record.key)
         return record
 
-    async def refresh_account(self, key: str, *, manual: bool = False) -> dict[str, Any] | None:
+    async def refresh_account(self, key: str) -> dict[str, Any] | None:
         """等待该账号的共享刷新，调用方断开不能取消其他调用方等待的任务。"""
-        return await asyncio.shield(self._start_account_refresh(key, manual=manual))
+        return await asyncio.shield(self._start_account_refresh(key))
 
-    def _start_account_refresh(self, key: str, *, manual: bool = False) -> asyncio.Task[dict[str, Any] | None]:
+    def _start_account_refresh(self, key: str) -> asyncio.Task[dict[str, Any] | None]:
         """启动单账号任务；后台调度只派发，不等待整个批次完成。"""
         task = self._refresh_tasks.get(key)
         if task is None or task.done():
-            task = asyncio.create_task(self._refresh_account_bounded(key, manual=manual))
+            task = asyncio.create_task(self._refresh_account_bounded(key))
             self._refresh_tasks[key] = task
         return task
 
-    async def _refresh_account_bounded(self, key: str, *, manual: bool) -> dict[str, Any] | None:
+    async def _refresh_account_bounded(self, key: str) -> dict[str, Any] | None:
         """给完整刷新设置时限，失败后淘汰会话并保留最后成功数据。"""
         runtime = self.runtimes.get(key)
-        # 只有显式的单账号手动刷新能查询停用账号，排队期间也可能发生停用。
-        if runtime is None or key in self._deleting or (not manual and not runtime.record.enabled):
+        # 自动和手动查询共用任务，账号删除期间不再访问其凭据。
+        if runtime is None or key in self._deleting:
             return None
         generation = runtime.auth_generation
         before = runtime.usage
@@ -634,7 +634,7 @@ class OAuthAccountPool:
                     attempt_generation = runtime.auth_generation
                     before = runtime.usage
                     try:
-                        usage = await self._refresh_account_once(key, manual=manual)
+                        usage = await self._refresh_account_once(key)
                         if usage is None and runtime.status == "available" and runtime.auth_generation != attempt_generation:
                             # 原生会话刷新了凭据或期间发生新登录，立即用新代次重读一次。
                             generation = runtime.auth_generation
@@ -671,7 +671,7 @@ class OAuthAccountPool:
         except Exception:
             logger.warning("额度读取会话清理失败或超时，已停止复用")
 
-    async def _refresh_account_once(self, key: str, *, manual: bool) -> dict[str, Any] | None:
+    async def _refresh_account_once(self, key: str) -> dict[str, Any] | None:
         """读取指定账号额度并更新调度权重。"""
         runtime = self.runtimes.get(key)
         if runtime is None:
@@ -687,10 +687,8 @@ class OAuthAccountPool:
         if not credentials_ready:
             runtime.next_refresh_at = time.time() + 30
             return None
-        # 重试或等待旧会话关闭后，再次确认后台任务仍允许发起查询。
-        if key in self._deleting or (not manual and not runtime.record.enabled):
-            return None
-        if not self._refresh_is_current(runtime, generation):
+        # 等待旧会话关闭期间，账号可能已被删除或换了授权。
+        if key in self._deleting or not self._refresh_is_current(runtime, generation):
             return None
         session = self._usage_sessions.get(key)
         if session is None:
@@ -838,7 +836,7 @@ class OAuthAccountPool:
                     "weightWindows": details.get(record.key, []),
                     "weightMultiplier": record.weight_multiplier,
                     "estimatedShare": weights.get(record.key, 0.0) / weight_total,
-                    "nextRefreshAt": runtime.next_refresh_at if runtime and record.enabled else 0,
+                    "nextRefreshAt": runtime.next_refresh_at if runtime else 0,
                     "lastSuccessfulRefreshAt": runtime.last_successful_refresh_at if runtime else 0,
                     "usageRefreshFailures": runtime.usage_refresh_failures if runtime else 0,
                     "usageStale": runtime is None or runtime.usage_stale(now),
@@ -884,9 +882,6 @@ class OAuthAccountPool:
         for key, record in records.items():
             existing = self.runtimes.get(key)
             if existing is not None:
-                # 恢复调度后在下一轮主动更新，不沿用停用时的缓存期限。
-                if record.enabled and not existing.record.enabled:
-                    existing.next_refresh_at = 0
                 existing.record = record
                 # 同账号重新登录可能不改变注册信息，仍必须重新核对凭据。
                 self._check_account_credentials(existing)
@@ -963,8 +958,7 @@ class OAuthAccountPool:
         else:
             runtime.status = "rate_limited"
             runtime.last_error = "5 小时额度或请求频率受限"
-            if runtime.record.enabled:
-                await self.refresh_account(runtime.record.key)
+            await self.refresh_account(runtime.record.key)
         self._update_scheduler()
 
     async def _background_loop(self) -> None:
@@ -981,15 +975,14 @@ class OAuthAccountPool:
                         last_forced_sync = time.monotonic()
                     if record is not None:
                         self._rebuild_runtimes()
-                        if record.enabled:
-                            self._start_account_refresh(record.key)
+                        self._start_account_refresh(record.key)
                 except Exception:
                     # 单次同步失败不能让刷新循环永久退出，也不能暴露原始认证错误。
                     logger.warning("OAuth 登录同步失败，后台额度刷新将继续重试")
                 now = time.time()
                 self.bindings.failures.cleanup(self.bindings.clock())
                 for key, runtime in self.runtimes.items():
-                    if runtime.record.enabled and key not in self._deleting and runtime.next_refresh_at <= now:
+                    if key not in self._deleting and runtime.next_refresh_at <= now:
                         self._start_account_refresh(key)
                 self._start_due_models()
         except asyncio.CancelledError:

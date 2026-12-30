@@ -141,7 +141,7 @@ auth:
 
 Use the account dispatch setting on the Configuration page to switch between single-account and multi-account routing. The OAuth Accounts page shares the same enabled state, and the Account Concurrency Load page refreshes active requests and queued tasks every second.
 
-Disabled accounts stay disabled through sign-in, credential sync, page refresh and restart. Automatic quota checks pause. Select **刷新额度** on the account card to check once. Select the account name and expand **启停记录** to view timestamps, state changes, sources and direct client IPs. The registry keeps the latest 500 changes across all accounts and removes an account’s entries on deletion.
+Disabled accounts stay disabled through sign-in, credential sync, page refresh and restart. They receive no requests and have zero weight and estimated share. Automatic quota checks follow the same schedule as for enabled accounts. Select **刷新额度** on a disabled account’s card for an immediate check. Select the account name and expand **启停记录** to view timestamps, state changes, sources and direct client IPs. The registry keeps the latest 500 changes across all accounts and removes an account’s entries on deletion.
 
 Management clients should include the account snapshot’s `dispatchRevision` in activation PATCH and dispatch PUT requests. On a 409 conflict, reload the accounts and review the selection. Legacy activation PATCH and dispatch PUT requests without a revision cannot reactivate disabled accounts.
 
