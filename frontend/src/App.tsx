@@ -34,6 +34,7 @@ import {
   fetchAdminModels,
   fetchRequestLogs,
   fetchOAuthAccounts,
+  fetchActivationHistory,
   fetchActiveOAuthLogin,
   saveOAuthDispatch,
   syncOAuthAccounts,
@@ -43,6 +44,7 @@ import {
   fetchOAuthLoginStatus,
   parseChatStreamLine,
   refreshAccountModels,
+  refreshAccountQuota,
   refreshOAuthAccounts,
   reloadCodexAuth,
   saveAdminConfig
@@ -79,6 +81,7 @@ import type {
   ChatUsage,
   CodexUsageRateLimit,
   CodexUsageSnapshot,
+  AccountActivationEvent,
   OAuthAccountsSnapshot,
   OAuthAccountSnapshot,
   OAuthLoginSession,
@@ -199,6 +202,8 @@ type AccountEditorState = {
 };
 
 type DispatchEditorState = {
+  // 保存打开弹窗时的版本，轮询结果不能让旧勾选列表自动变成新草稿。
+  dispatchRevision?: number;
   mode: "single" | "multi";
   singleAccountKey: string;
   enabledAccountKeys: string[];
@@ -668,11 +673,88 @@ function accountCardUsageWindow(account: OAuthAccountSnapshot) {
   return exhaustedWeekly || primaryUsageWindow(account);
 }
 
-function QuotaFreshness({ account }: { account: OAuthAccountSnapshot }) {
+// 账号详情中按需加载记录。关闭抽屉、切换账号或版本变化后忽略旧响应。
+function ActivationHistory({ apiKey, accountKey, revision }: {
+  apiKey: string;
+  accountKey: string;
+  revision?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const [events, setEvents] = useState<AccountActivationEvent[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setEvents(null);
+    setError("");
+    void fetchActivationHistory(apiKey, accountKey).then((items) => {
+      if (!cancelled) setEvents(items);
+    }).catch((caught) => {
+      if (!cancelled) setError(caught instanceof Error ? caught.message : "启停记录读取失败");
+    });
+    return () => { cancelled = true; };
+  }, [apiKey, accountKey, open, revision]);
+  const sources = {
+    account_toggle: "单账号启停",
+    single_switch: "切换唯一账号",
+    dispatch_single: "单账户调度设置",
+    dispatch_multi: "多账户调度设置"
+  };
+  return (
+    <section className="codex-limit-card activation-history">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+        启停记录 <span>{open ? "收起" : "展开"}</span>
+      </button>
+      {open && (error ? <div className="field-error" role="alert">{error}</div>
+        : !events ? <span>读取中…</span>
+        : !events.length ? <span>暂无启停记录，仅记录功能上线后的变更。</span>
+        : <ol>
+          {events.map((event, index) => (
+            <li key={index}>
+              <time>{formatResetTime(event.timestamp)}</time>
+              <strong>{event.before ? "启用" : "停用"} → {event.after ? "启用" : "停用"}</strong>
+              <span>{sources[event.source] || "未知来源"}</span>
+              <span>客户端 IP {formatClientIp(event.clientIp)}</span>
+            </li>
+          ))}
+        </ol>)}
+    </section>
+  );
+}
+
+function QuotaFreshness({ account, onRefresh }: {
+  account: OAuthAccountSnapshot;
+  onRefresh: () => Promise<OAuthAccountsSnapshot>;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
   // 登录失效优先显示账号状态。初次读取尚无快照时不能把不存在的数据标成过期。
   const updatedAt = account.lastSuccessfulRefreshAt || 0;
   const loginRequired = needsOAuthLogin(account.status);
   const failures = account.usageRefreshFailures ?? 0;
+  // 停用只保留上次成功快照，避免提示不存在的自动重试。
+  if (!account.enabled) {
+    return (
+      <p className="quota-freshness" role="status">
+        <span>自动刷新已暂停</span>
+        {updatedAt ? <span>上次更新 {formatResetTime(updatedAt)}</span> : null}
+        <button type="button" className="quota-refresh-link" disabled={pending || account.usageRefreshing || loginRequired}
+          onClick={async (event) => {
+            event.stopPropagation();
+            setPending(true);
+            setError("");
+            try {
+              await onRefresh();
+            } catch (caught) {
+              setError(caught instanceof Error ? caught.message : "额度刷新失败");
+            } finally {
+              setPending(false);
+            }
+          }}>{pending || account.usageRefreshing ? "刷新中…" : "刷新额度"}</button>
+        {error || account.lastError ? <span className="quota-error">{error || account.lastError}</span> : null}
+      </p>
+    );
+  }
   const stale = !loginRequired && account.usageStale && (updatedAt > 0 || failures > 0);
   const retrying = !loginRequired && failures > 0 && !stale;
   return (
@@ -808,7 +890,22 @@ export function App() {
   const [codexUsage, setCodexUsage] = useState<CodexUsageSnapshot | null>(null);
   const [codexUsageError, setCodexUsageError] = useState("");
   const [isLoadingCodexUsage, setIsLoadingCodexUsage] = useState(false);
-  const [oauthAccounts, setOauthAccounts] = useState<OAuthAccountsSnapshot | null>(null);
+  // 调度版本优先。同版本或旧服务的返回值按请求发起顺序处理，防止迟到的轮询覆盖手动操作。
+  const accountRequestId = useRef(0);
+  const [accountResult, setAccountResult] = useState<{ snapshot: OAuthAccountsSnapshot; id: number } | null>(null);
+  const oauthAccounts = accountResult?.snapshot;
+  const receiveAccounts = useCallback(async (request: Promise<OAuthAccountsSnapshot>) => {
+    const id = ++accountRequestId.current;
+    const snapshot = await request;
+    setAccountResult((previous) => {
+      const revision = snapshot.dispatchRevision ?? 0;
+      const current = previous?.snapshot.dispatchRevision ?? 0;
+      if (previous && (revision < current || (revision === current && id < previous.id))) return previous;
+      return { snapshot, id };
+    });
+    return snapshot;
+  }, []);
+  const [togglingAccount, setTogglingAccount] = useState(false);
   const [isLoadingOauthAccounts, setIsLoadingOauthAccounts] = useState(false);
   const [oauthLoginSession, setOauthLoginSession] = useState<OAuthLoginSession | null>(null);
   const [isCancellingOAuthLogin, setIsCancellingOAuthLogin] = useState(false);
@@ -844,6 +941,12 @@ export function App() {
   const oauthLoginPollRef = useRef<{ sessionId: string; token: number } | null>(null);
   const oauthLoginPollTokenRef = useRef(0);
 
+  // 同名账号在重启后可能暂时没有套餐信息，保留稳定的账号键尾以便核对。
+  const accountLabel = useCallback((account: OAuthAccountSnapshot) => {
+    const duplicate = oauthAccounts?.accounts.some((other) => other.key !== account.key && other.alias === account.alias);
+    return duplicate ? `${account.alias} · …${account.key.slice(-6)}` : account.alias;
+  }, [oauthAccounts]);
+
   // 抽屉始终从最新额度快照派生内容，刷新后无需重新打开。
   const selectedQuotaDetails = useMemo(() => {
     if (!quotaDetailSelection) {
@@ -856,7 +959,7 @@ export function App() {
       }
       return {
         account,
-        accountLabel: account.alias,
+        accountLabel: accountLabel(account),
         planType: account.usage?.planType || "未知套餐",
         usage: account.usage
       };
@@ -870,7 +973,7 @@ export function App() {
       planType: codexUsage.planType,
       usage: codexUsage
     };
-  }, [codexUsage, oauthAccounts, quotaDetailSelection]);
+  }, [codexUsage, oauthAccounts, quotaDetailSelection, accountLabel]);
 
   // layout effect 可以在浏览器绘制前应用主题，避免启动时闪一下错误主题。
   useLayoutEffect(() => {
@@ -981,13 +1084,13 @@ export function App() {
     try {
       setError("");
       setIsLoadingOauthAccounts(true);
-      setOauthAccounts(await (force ? refreshOAuthAccounts(apiKey) : fetchOAuthAccounts(apiKey)));
+      await receiveAccounts(force ? refreshOAuthAccounts(apiKey) : fetchOAuthAccounts(apiKey));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "OAuth 账号读取失败");
     } finally {
       setIsLoadingOauthAccounts(false);
     }
-  }, [apiKey]);
+  }, [apiKey, receiveAccounts]);
 
   // 手动刷新时更新页面当前实际展示的数据源，多账号模式由后端批量强刷。
   const refreshQuotaStatus = useCallback(async () => {
@@ -995,7 +1098,7 @@ export function App() {
       setCodexUsageError("");
       setIsLoadingCodexUsage(true);
       if (oauthAccounts?.accounts.length) {
-        setOauthAccounts(await refreshOAuthAccounts(apiKey));
+        await receiveAccounts(refreshOAuthAccounts(apiKey));
       } else {
         setCodexUsage(await fetchCodexUsage(apiKey));
       }
@@ -1004,19 +1107,36 @@ export function App() {
     } finally {
       setIsLoadingCodexUsage(false);
     }
-  }, [apiKey, oauthAccounts]);
+  }, [apiKey, oauthAccounts, receiveAccounts]);
 
   const syncAccounts = useCallback(async () => {
     try {
       setError("");
       setIsLoadingOauthAccounts(true);
-      setOauthAccounts(await syncOAuthAccounts(apiKey));
+      await receiveAccounts(syncOAuthAccounts(apiKey));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "OAuth 同步失败");
     } finally {
       setIsLoadingOauthAccounts(false);
     }
-  }, [apiKey]);
+  }, [apiKey, receiveAccounts]);
+
+  // 启停冲突后读取服务器现状，绝不自动重发旧意图。
+  const toggleAccount = async (account: OAuthAccountSnapshot) => {
+    if (togglingAccount) return;
+    setTogglingAccount(true);
+    setError("");
+    try {
+      await receiveAccounts(updateOAuthAccount(apiKey, account.key, {
+        enabled: !account.enabled, dispatchRevision: oauthAccounts?.dispatchRevision
+      }));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "账号启停失败");
+      await receiveAccounts(fetchOAuthAccounts(apiKey)).catch(() => null);
+    } finally {
+      setTogglingAccount(false);
+    }
+  };
 
   const openDispatchEditor = useCallback(() => {
     if (!oauthAccounts?.accounts.length) {
@@ -1024,6 +1144,7 @@ export function App() {
     }
     const firstEnabled = oauthAccounts.accounts.find((account) => account.enabled);
     setDispatchEditor({
+      dispatchRevision: oauthAccounts.dispatchRevision,
       mode: oauthAccounts.dispatchMode,
       singleAccountKey: oauthAccounts.singleAccountKey || firstEnabled?.key || oauthAccounts.accounts[0].key,
       enabledAccountKeys: oauthAccounts.accounts.filter((account) => account.enabled).map((account) => account.key),
@@ -1032,8 +1153,9 @@ export function App() {
     });
   }, [oauthAccounts]);
 
+  const dispatchConflict = dispatchEditor && dispatchEditor.dispatchRevision !== oauthAccounts?.dispatchRevision;
   const saveDispatchEditor = useCallback(async () => {
-    if (!dispatchEditor || dispatchEditor.saving) {
+    if (!dispatchEditor || dispatchEditor.saving || dispatchConflict) {
       return;
     }
     if (dispatchEditor.mode === "multi" && dispatchEditor.enabledAccountKeys.length === 0) {
@@ -1046,13 +1168,13 @@ export function App() {
     }
     setDispatchEditor({ ...dispatchEditor, saving: true, error: "" });
     try {
-      const snapshot = await saveOAuthDispatch(
+      await receiveAccounts(saveOAuthDispatch(
         apiKey,
         dispatchEditor.mode === "single"
           ? { mode: "single", singleAccountKey: dispatchEditor.singleAccountKey }
-          : { mode: "multi", enabledAccountKeys: dispatchEditor.enabledAccountKeys }
-      );
-      setOauthAccounts(snapshot);
+          : { mode: "multi", enabledAccountKeys: dispatchEditor.enabledAccountKeys },
+        dispatchEditor.dispatchRevision
+      ));
       setDispatchEditor(null);
     } catch (caught) {
       setDispatchEditor({
@@ -1060,8 +1182,9 @@ export function App() {
         saving: false,
         error: caught instanceof Error ? caught.message : "账户调度策略保存失败"
       });
+      await receiveAccounts(fetchOAuthAccounts(apiKey)).catch(() => null);
     }
-  }, [apiKey, dispatchEditor]);
+  }, [apiKey, dispatchEditor, dispatchConflict, receiveAccounts]);
 
   const watchOAuthLogin = useCallback(async (initialSession: OAuthLoginSession) => {
     setOauthLoginSession(initialSession);
@@ -1194,8 +1317,7 @@ export function App() {
     }
     setAccountEditor({ ...accountEditor, saving: true, error: "" });
     try {
-      const snapshot = await updateOAuthAccount(apiKey, accountEditor.account.key, patch);
-      setOauthAccounts(snapshot);
+      await receiveAccounts(updateOAuthAccount(apiKey, accountEditor.account.key, patch));
       setAccountEditor(null);
     } catch (caught) {
       setAccountEditor({
@@ -1204,7 +1326,7 @@ export function App() {
         error: caught instanceof Error ? caught.message : "账号设置保存失败"
       });
     }
-  }, [accountEditor, apiKey]);
+  }, [accountEditor, apiKey, receiveAccounts]);
 
   // 配置加载成功后，同步默认模型和动态目录到聊天区。
   useEffect(() => {
@@ -1237,19 +1359,15 @@ export function App() {
       return;
     }
     // 仅同步可见页面的缓存与新鲜度；自动读取额度仍由后端按账号控制频率。
-    let cancelled = false;
     const interval = window.setInterval(() => {
-      void fetchOAuthAccounts(apiKey).then((snapshot) => {
-        if (!cancelled) setOauthAccounts(snapshot);
-      }).catch(() => {
+      void receiveAccounts(fetchOAuthAccounts(apiKey)).catch(() => {
         // 暂时断网保留当前数据，下一次轮询继续尝试，不覆盖手动刷新错误。
       });
     }, 15000);
     return () => {
-      cancelled = true;
       window.clearInterval(interval);
     };
-  }, [activeTab, apiKey]);
+  }, [activeTab, apiKey, receiveAccounts]);
 
   // 流式输出时自动滚动到最新消息。
   useEffect(() => {
@@ -1757,8 +1875,7 @@ export function App() {
             onClick={() => {
               setActiveTab("usage-status");
               void (async () => {
-                const accounts = await fetchOAuthAccounts(apiKey).catch(() => null);
-                if (accounts) setOauthAccounts(accounts);
+                const accounts = await receiveAccounts(fetchOAuthAccounts(apiKey)).catch(() => null);
                 // 全部账号尚无快照时，兼容接口会返回 502，直接展示各账号的实际原因。
                 if (accounts?.accounts.length && !accounts.accounts.some((account) => account.usage)) {
                   setCodexUsageError("");
@@ -2502,7 +2619,7 @@ export function App() {
                       <div>
                         <h3>
                           <button className="oauth-account-detail-trigger" type="button" aria-haspopup="dialog">
-                            {account.alias}
+                            {accountLabel(account)}
                             <span aria-hidden="true">查看详情 →</span>
                           </button>
                         </h3>
@@ -2517,10 +2634,10 @@ export function App() {
                       <span><span className="metric-label">权重</span><strong>{formatDisplayWeight(account.weight)}</strong></span>
                       <span><span className="metric-label">权重倍率</span><strong>{account.weightMultiplier ?? 1}×</strong></span>
                       <span><span className="metric-label">预计占比</span><strong>{Math.round(account.estimatedShare * 100)}%</strong></span>
-                      <span><span className="metric-label">{primaryWindow?.label || "额度"} 剩余</span><strong>{primaryWindow?.remainingPercent ?? "-"}%</strong></span>
+                      <span><span className="metric-label">{primaryWindow?.label || "额度"} 剩余</span><strong>{primaryWindow ? `${primaryWindow.remainingPercent}%` : "—"}</strong></span>
                       <span><span className="metric-label">{primaryWindow?.label || "额度"} 重置</span><strong>{formatResetTime(primaryWindow?.resetAt || 0)}</strong></span>
                     </div>
-                    <QuotaFreshness account={account} />
+                    <QuotaFreshness account={account} onRefresh={() => receiveAccounts(refreshAccountQuota(apiKey, account.key))} />
                     <div className="oauth-account-footer">
                       {primaryWindow ? (
                         <div className="oauth-quota-visual">
@@ -2583,9 +2700,9 @@ export function App() {
                       >权重设置</button>
                       <button
                         className="secondary-button"
-                        disabled={cannotDisable && account.enabled}
+                        disabled={togglingAccount || (cannotDisable && account.enabled)}
                         title={cannotDisable && account.enabled ? "至少需要保留一个启用账户" : undefined}
-                        onClick={async () => setOauthAccounts(await updateOAuthAccount(apiKey, account.key, { enabled: !account.enabled }))}
+                        onClick={() => void toggleAccount(account)}
                       >{account.enabled ? "停用" : "启用"}</button>
                       <button className="secondary-button" onClick={() => void beginOAuthLogin(false)}>重新登录</button>
                       <button
@@ -2596,7 +2713,7 @@ export function App() {
                           if (!window.confirm(`确认删除 ${account.alias}（…${account.key.slice(-6)}）并清空该账号的请求和用量日志？此操作无法撤销。`)) return;
                           try {
                             setError("");
-                            setOauthAccounts(await deleteOAuthAccount(apiKey, account.key));
+                            await receiveAccounts(deleteOAuthAccount(apiKey, account.key));
                             // 返回日志页时重新加载，防止短暂显示已删除的历史。
                             logCursor.current = undefined;
                             setLogs([]);
@@ -2730,10 +2847,10 @@ export function App() {
                 {oauthAccounts.accounts.map((account) => (
                   <section className="codex-account-usage" key={account.key}>
                     <div className="oauth-account-head">
-                      <div><h3>{account.alias}</h3><p><strong>{formatPlanType(account.usage?.planType || "-")}</strong> · 预计占比 {Math.round(account.estimatedShare * 100)}%</p></div>
+                      <div><h3>{accountLabel(account)}</h3><p><strong>{formatPlanType(account.usage?.planType || "-")}</strong> · 预计占比 {Math.round(account.estimatedShare * 100)}%</p></div>
                       <AccountStatus account={account} />
                     </div>
-                    <QuotaFreshness account={account} />
+                    <QuotaFreshness account={account} onRefresh={() => receiveAccounts(refreshAccountQuota(apiKey, account.key))} />
                     {account.usage ? (
                       <UsageLimitCard
                         detailLabel={`查看 ${account.alias} Codex 主额度详情`}
@@ -2816,7 +2933,7 @@ export function App() {
                   key={selectedQuotaDetails.account.key}
                   account={selectedQuotaDetails.account}
                   onRefresh={async () => {
-                    setOauthAccounts(await refreshAccountModels(apiKey, selectedQuotaDetails.account!.key));
+                    await receiveAccounts(refreshAccountModels(apiKey, selectedQuotaDetails.account!.key));
                   }}
                 />
               ) : null}
@@ -2839,9 +2956,15 @@ export function App() {
                 <div className="empty-state">
                   <Gauge size={28} />
                   <h3>暂无额度数据</h3>
-                  <p>关闭详情后可点击账号页的“刷新”，重新读取额度。</p>
+                  <p>{selectedQuotaDetails.account?.enabled === false
+                    ? "自动刷新已暂停，可在账号卡片上点击“刷新额度”。"
+                    : "关闭详情后可点击账号页的“刷新”，重新读取额度。"}</p>
                 </div>
               )}
+              {selectedQuotaDetails.account ? (
+                <ActivationHistory apiKey={apiKey} accountKey={selectedQuotaDetails.account.key}
+                  key={`history-${selectedQuotaDetails.account.key}`} revision={oauthAccounts?.dispatchRevision} />
+              ) : null}
             </div>
           </aside>
         </div>
@@ -3036,7 +3159,7 @@ export function App() {
                     onChange={(event) => setDispatchEditor({ ...dispatchEditor, singleAccountKey: event.target.value, error: "" })}
                   >
                     {oauthAccounts.accounts.map((account) => (
-                      <option value={account.key} key={account.key}>{account.alias}</option>
+                      <option value={account.key} key={account.key}>{accountLabel(account)}</option>
                     ))}
                   </select>
                 </label>
@@ -3057,20 +3180,24 @@ export function App() {
                             error: ""
                           })}
                         />
-                        <span><strong>{account.alias}</strong><small>{formatPlanType(account.usage?.planType || "未知套餐")}</small></span>
+                        <span><strong>{accountLabel(account)}</strong><small>{formatPlanType(account.usage?.planType || "未知套餐")}</small></span>
                       </label>
                     );
                   })}
                 </div>
               )}
-              {dispatchEditor.error ? <div className="account-modal-error">{dispatchEditor.error}</div> : null}
+              {dispatchConflict || dispatchEditor.error ? (
+                <div className="account-modal-error" role="alert">
+                  {dispatchConflict ? "账号启停状态或调度策略已变更，请重新打开设置。" : dispatchEditor.error}
+                </div>
+              ) : null}
             </div>
 
             <div className="account-modal-actions">
               <button className="secondary-button" type="button" onClick={() => setDispatchEditor(null)} disabled={dispatchEditor.saving}>
                 取消
               </button>
-              <button className="primary-button" type="submit" disabled={dispatchEditor.saving}>
+              <button className="primary-button" type="submit" disabled={dispatchEditor.saving || !!dispatchConflict}>
                 {dispatchEditor.saving ? "保存中" : "保存策略"}
               </button>
             </div>

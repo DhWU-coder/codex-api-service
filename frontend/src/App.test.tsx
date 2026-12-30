@@ -114,6 +114,7 @@ const codexUsageStatus: CodexUsageSnapshot = {
 
 // OAuth 账号页测试数据覆盖权重、主额度重置时间和账号编辑操作。
 const oauthAccountsStatus: OAuthAccountsSnapshot = {
+  dispatchRevision: 4,
   accounts: [
     {
       key: "account-a",
@@ -330,6 +331,14 @@ describe("App theme mode", () => {
         }
         if (url === "/admin/oauth/accounts/refresh" && method === "POST") {
           return new Response(JSON.stringify(oauthAccountsRefreshResponse), { status: 200 });
+        }
+        if (url === "/admin/oauth/accounts/account-a/refresh" && method === "POST") {
+          return Response.json(oauthAccountsRefreshResponse);
+        }
+        if (url === "/admin/oauth/accounts/account-a/activation-history") {
+          return Response.json({ items: [{
+            timestamp: 1783814500, before: true, after: false, source: "dispatch_single", clientIp: "127.0.0.1"
+          }] });
         }
         if (url === "/admin/oauth/accounts/account-a/models/refresh" && method === "POST") {
           return new Response(JSON.stringify(oauthAccountsRefreshResponse), { status: 200 });
@@ -765,6 +774,80 @@ describe("App theme mode", () => {
     expect(screen.queryByRole("dialog", { name: "额度详情" })).toBeNull();
   });
 
+  it("停用后丢弃迟到的旧额度快照，单独刷新不启用账号并可查看记录", async () => {
+    // 模拟批量刷新先发出，直到停用操作成功后才返回旧的启用状态。
+    const first = oauthAccountsStatus.accounts[0];
+    const second = { ...first, alias: "账号 B", key: "account-b" };
+    const initial = { ...oauthAccountsStatus, accounts: [first, second] };
+    oauthAccountsResponse = initial;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "OAuth 账号" }));
+    const card = within((await screen.findByRole("button", { name: "账号 A" })).closest("article")!);
+    let finish!: (response: Response) => void;
+    const delay = new Promise<Response>((resolve) => { finish = resolve; });
+    vi.mocked(fetch).mockReturnValueOnce(delay);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    oauthAccountsResponse = {
+      ...initial, dispatchRevision: 5,
+      accounts: [{ ...first, enabled: false, usage: null, lastSuccessfulRefreshAt: 0, usageRefreshFailures: 1 }, second]
+    };
+    fireEvent.click(card.getByRole("button", { name: "停用" }));
+    expect(await card.findByText("自动刷新已暂停")).toBeTruthy();
+    await act(async () => { finish(Response.json(initial)); });
+    expect(card.getByText("已停用")).toBeTruthy();
+    expect(card.queryByText("刷新失败，自动重试中")).toBeNull();
+    oauthAccountsRefreshResponse = {
+      ...oauthAccountsResponse, accounts: [{ ...first, enabled: false }, second]
+    };
+    fireEvent.click(card.getByRole("button", { name: "刷新额度" }));
+    expect(await card.findByRole("progressbar")).toBeTruthy();
+    expect(card.getByRole("button", { name: "启用" })).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(capturedRequests).toContainEqual({ method: "POST", url: "/admin/oauth/accounts/account-a/refresh" });
+    fireEvent.click(card.getByRole("button", { name: "账号 A" }));
+    const history = await screen.findByRole("button", { name: "启停记录 展开" });
+    expect(capturedRequests.some((item) => item.url.endsWith("/activation-history"))).toBe(false);
+    fireEvent.click(history);
+    expect(await screen.findByText("启用 → 停用")).toBeTruthy();
+    expect(screen.getByText("单账户调度设置")).toBeTruthy();
+    expect(screen.getByText("客户端 IP 本机（127.0.0.1）")).toBeTruthy();
+  });
+
+  it("同名账号即使缺少额度快照也能按标识末六位区分", async () => {
+    // 停用账号重启后不会主动查询套餐，账号页和调度弹窗仍需区分相同邮箱。
+    const first = { ...oauthAccountsStatus.accounts[0], key: "key-123456", usage: null, enabled: false };
+    oauthAccountsResponse = {
+      ...oauthAccountsStatus, accounts: [first, { ...first, key: "key-654321", enabled: true }]
+    };
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "OAuth 账号" }));
+    const card = (await screen.findByRole("button", { name: "账号 A · …123456" })).closest("article")!;
+    expect(within(card).getByText("已停用")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "配置" }));
+    fireEvent.click(await screen.findByRole("button", { name: "设置账户调度策略" }));
+    expect(screen.getByRole("checkbox", { name: /123456/ }).hasAttribute("checked")).toBe(false);
+    expect(screen.getByRole("checkbox", { name: /654321/ }).hasAttribute("checked")).toBe(true);
+  });
+
+  it("调度保存冲突时重新读取账号并阻止再次提交旧草稿", async () => {
+    // 其他页面停用后，同一份草稿不得用新的版本号再次提交。
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "配置" }));
+    fireEvent.click(await screen.findByRole("button", { name: "设置账户调度策略" }));
+    const save = await screen.findByRole("button", { name: "保存策略" });
+    oauthAccountsResponse = { ...oauthAccountsStatus, dispatchRevision: 5 };
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ detail: "冲突" }, { status: 409 }));
+    fireEvent.click(save);
+    expect(await screen.findByText("账号启停状态或调度策略已变更，请重新打开设置。")).toBeTruthy();
+    expect(save.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "设置账户调度策略" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存策略" }));
+    await waitFor(() => expect(capturedRequests).toContainEqual({
+      url: "/admin/oauth/dispatch", method: "PUT", body: { mode: "multi", enabledAccountKeys: ["account-a"], dispatchRevision: 5 }
+    }));
+  });
+
   it("keeps enable, relogin and delete actions independent from the quota drawer", async () => {
     // 管理区内全部按钮都应隔离点击冒泡，并继续调用原本的操作。
     oauthAccountsResponse = {
@@ -779,7 +862,7 @@ describe("App theme mode", () => {
       const card = (await screen.findByRole("button", { name: "账号 A" })).closest("article")!;
       fireEvent.click(within(card).getByRole("button", { name: "停用" }));
       await waitFor(() => expect(capturedRequests).toContainEqual({
-        url: "/admin/oauth/accounts/account-a", method: "PATCH", body: { enabled: false }
+        url: "/admin/oauth/accounts/account-a", method: "PATCH", body: { enabled: false, dispatchRevision: 4 }
       }));
       expect(screen.queryByRole("dialog", { name: "额度详情" })).toBeNull();
       fireEvent.click(within(card).getByRole("button", { name: "重新登录" }));
@@ -1100,7 +1183,7 @@ describe("App theme mode", () => {
       expect(capturedRequests).toContainEqual({
         url: "/admin/oauth/dispatch",
         method: "PUT",
-        body: { mode: "single", singleAccountKey: "account-a" }
+        body: { mode: "single", singleAccountKey: "account-a", dispatchRevision: 4 }
       });
     });
   });

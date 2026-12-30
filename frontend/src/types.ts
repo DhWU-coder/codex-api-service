@@ -189,7 +189,18 @@ export type OAuthAccountSnapshot = {
   usageRefreshing?: boolean;
 };
 
+// 启停记录按账号查询，客户端地址不进入常规轮询结果。
+export type AccountActivationEvent = {
+  timestamp: number;
+  before: boolean;
+  after: boolean;
+  source: "account_toggle" | "single_switch" | "dispatch_single" | "dispatch_multi";
+  clientIp: string | null;
+};
+
 export type OAuthAccountsSnapshot = {
+  // 旧服务未提供调度版本，读取时保留兼容。
+  dispatchRevision?: number;
   accounts: OAuthAccountSnapshot[];
   dispatchMode: "single" | "multi";
   singleAccountKey: string | null;

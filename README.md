@@ -19,6 +19,8 @@ http://127.0.0.1:1219/v1
 - `GET /ui` 本地控制台
 - `GET /admin/health` 控制台运行状态
 - `GET /admin/models` 控制台模型目录
+- `GET /admin/oauth/accounts/{account_key}/activation-history` 查询账号启停记录
+- `POST /admin/oauth/accounts/{account_key}/refresh` 手动刷新指定账号额度
 - `POST /admin/oauth/accounts/{account_key}/models/refresh` 刷新指定账号的模型目录
 - 非流式和 `stream: true` 流式 SSE
 - 成功响应后写入 `.codex-usage/usage.jsonl`
@@ -139,6 +141,10 @@ concurrency:
 
 每个账号还可以在“OAuth 账号”页单独设置最大并发数。全局和账号并发默认均不限制；达到上限后请求最多排队 600 秒。
 “配置”页的账户调度策略可以切换单账户或多账户模式，启停状态会与“OAuth 账号”页同步；“账户并发负载”页每秒展示各账号实时并发和等待队列数量。
+
+手动停用后，同一账号重新登录、同步凭据、刷新页面或重启服务都会保留停用状态。停用账号暂停后台额度查询。在账号卡片点击“刷新额度”可单独查询一次。点击账号名称，展开“启停记录”可查看变更时间、前后状态、操作来源和直连客户端 IP。注册表保留全局最近 500 条变更，删除账号时一并清除其记录。
+
+管理客户端应将读取账号列表时的 `dispatchRevision` 随启停 PATCH 和调度 PUT 提交。版本冲突会返回 409，需重新读取账号并核对选择。旧版不传版本的启停 PATCH 和调度 PUT 无法重新启用停用账号。
 
 也可以用环境变量临时设置本地 API key：
 

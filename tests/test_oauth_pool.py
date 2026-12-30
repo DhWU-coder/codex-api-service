@@ -1015,3 +1015,63 @@ async def test_snapshot_estimated_share_uses_custom_multiplier_and_keeps_unavail
         assert accounts["account-a"]["weight"] == 0
     finally:
         await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_disabled_account_skips_startup_sync_and_timer_but_can_refresh_manually(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """停用账号即使正好是当前 CLI 账号，也只在单独手动刷新时发起一次额度查询。"""
+    source = tmp_path / "login.json"
+    config = AppConfig(
+        project_root=tmp_path,
+        auth=AuthConfig(account_store_path=tmp_path / ".codex-oauth", import_auth_path=source),
+    )
+    initial = OAuthAccountPool(config=config)
+    active = await add_pool_account(initial, "active")
+    disabled = await add_pool_account(initial, "disabled")
+    await initial.store.update(disabled.key, enabled=False)
+    source.write_bytes(initial.store.auth_path(disabled.key).read_bytes())
+    await initial.close()
+
+    # 以同一目录重新启动，使用假的 RPC 代替外部 Codex 进程。
+    pool = OAuthAccountPool(config=config)
+    active_session = FakeUsageSession(usage_snapshot(80))
+    disabled_session = FakeUsageSession(usage_snapshot(60))
+    pool._usage_sessions = {active.key: active_session, disabled.key: disabled_session}
+
+    async def fake_fetch(*, client_version: str, app_server_rpc: Any) -> dict[str, Any]:
+        """记录真实调度流程最终发起的查询次数。"""
+        return await app_server_rpc(client_version, 1.0)
+
+    monkeypatch.setattr(oauth_pool_module, "fetch_codex_usage_snapshot", fake_fetch)
+    monkeypatch.setattr(oauth_pool_module, "_codex_client_version", lambda: "test")
+    monkeypatch.setattr(oauth_pool_module, "BACKGROUND_POLL_SECONDS", 0.005)
+    try:
+        await pool.ensure_initialized()
+        assert disabled.key not in pool._refresh_tasks
+        await pool._refresh_tasks[active.key]
+        await pool.sync_global()
+        await pool.refresh_enabled_accounts()
+        # 强制下一轮定时任务识别文件变化，并等待它实际完成一次自动同步。
+        source.write_bytes(source.read_bytes() + b" ")
+        async with asyncio.timeout(1):
+            while pool.sync._signature != pool.sync._file_signature():
+                await asyncio.sleep(0.005)
+        assert active_session.read_count >= 2
+        assert disabled.key not in pool._refresh_tasks
+        assert disabled_session.read_count == 0
+        assert await pool.refresh_account(disabled.key, manual=True) == usage_snapshot(60)
+        assert disabled_session.read_count == 1
+        item = next(item for item in pool.snapshot()["accounts"] if item["key"] == disabled.key)
+        assert not item["enabled"] and item["weight"] == item["estimatedShare"] == item["nextRefreshAt"] == 0
+        # 已派发但尚未执行的后台任务也要重新检查最新的启停状态。
+        await pool.store.update(disabled.key, enabled=True)
+        pool._rebuild_runtimes()
+        assert pool.runtimes[disabled.key].next_refresh_at == 0
+        pending = pool._start_account_refresh(disabled.key)
+        await pool.store.update(disabled.key, enabled=False)
+        pool._rebuild_runtimes()
+        assert await pending is None and disabled_session.read_count == 1
+    finally:
+        await pool.close()

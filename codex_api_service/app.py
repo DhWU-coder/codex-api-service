@@ -437,6 +437,7 @@ def create_app(
         if account_pool is None:
             return {
                 "accounts": [],
+                "dispatchRevision": 0,
                 "dispatchMode": "multi",
                 "singleAccountKey": None,
                 "globalCurrentConcurrency": 0,
@@ -479,7 +480,12 @@ def create_app(
                 mode=str(body.get("mode") or ""),
                 single_account_key=body.get("singleAccountKey") if isinstance(body.get("singleAccountKey"), str) else None,
                 enabled_account_keys=set(enabled_keys) if isinstance(enabled_keys, list) else None,
+                # 缺少版本的旧调度草稿不能重新启用账号。
+                expected_revision=body.get("dispatchRevision"),
+                client_ip=_request_client_ip(request),
             )
+        except OSError as error:
+            raise HTTPException(status_code=500, detail="账号设置保存失败，请检查文件权限和剩余空间") from error
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -531,20 +537,34 @@ def create_app(
         if account_pool is None:
             raise HTTPException(status_code=409, detail="Multi OAuth account pool is unavailable")
         body = await request.json()
+        if "enabled" in body and not isinstance(body["enabled"], bool):
+            raise HTTPException(status_code=409, detail="启停状态必须为布尔值")
         try:
             await account_pool.store.update(
                 account_key,
                 alias=body.get("alias") if "alias" in body else None,
                 enabled=body.get("enabled") if "enabled" in body else None,
+                expected_revision=body.get("dispatchRevision"),
+                client_ip=_request_client_ip(request),
                 max_concurrency=body.get("maxConcurrency", ...) if "maxConcurrency" in body else ...,
                 weight_multiplier=body.get("weightMultiplier") if "weightMultiplier" in body else ...,
             )
         except KeyError as error:
             raise HTTPException(status_code=404, detail="OAuth account not found") from error
+        except OSError as error:
+            raise HTTPException(status_code=500, detail="账号设置保存失败，请检查文件权限和剩余空间") from error
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         account_pool._rebuild_runtimes()
         return account_pool.snapshot()
+
+    @app.get("/admin/oauth/accounts/{account_key}/activation-history")
+    async def admin_oauth_activation_history(account_key: str, request: Request) -> dict[str, Any]:
+        """按需读取启停记录，避免轮询快照携带客户端地址。"""
+        _require_local_auth(request, app_config)
+        if account_pool is None or account_pool.store.get(account_key) is None:
+            raise HTTPException(status_code=404, detail="OAuth account not found")
+        return {"items": account_pool.store.activation_history(account_key)}
 
     @app.delete("/admin/oauth/accounts/{account_key}")
     async def admin_oauth_account_delete(account_key: str, request: Request) -> dict[str, Any]:
@@ -568,7 +588,8 @@ def create_app(
         _require_local_auth(request, app_config)
         if account_pool is None:
             raise HTTPException(status_code=409, detail="Multi OAuth account pool is unavailable")
-        usage = await account_pool.refresh_account(account_key)
+        await account_pool.ensure_initialized()
+        usage = await account_pool.refresh_account(account_key, manual=True)
         if usage is None and account_pool.store.get(account_key) is None:
             raise HTTPException(status_code=404, detail="OAuth account not found")
         return account_pool.snapshot()

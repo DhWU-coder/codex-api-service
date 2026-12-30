@@ -283,3 +283,60 @@ async def test_deleted_cli_account_requires_manual_import(tmp_path: Path) -> Non
     restored = await sync.sync_once(force=True, manual=True)
     assert restored and restored.key == original.key
     assert await OAuthSyncService(store=OAuthAccountStore(root), import_path=source).sync_once() == restored
+
+
+@pytest.mark.asyncio
+async def test_activation_revision_survives_login_sync_restart_and_cleanup(tmp_path: Path) -> None:
+    """验证停用状态不受授权来源切换、重启、普通设置和幂等操作影响。"""
+    store = OAuthAccountStore(tmp_path)
+    first = await store.import_credentials(credentials("first", "old"), source="web-oauth")
+    second = await store.import_credentials(credentials("second", "other"), source="web-oauth")
+    await store.update(first.key, enabled=False, expected_revision=store.dispatch_revision, client_ip="::1")
+    revision = store.dispatch_revision
+    await store.update(first.key, enabled=False, alias="新名字", weight_multiplier=0.5)
+    await store.import_credentials(credentials("first", "new"), source="web-oauth")
+    await store.import_auth_file(store.auth_path(first.key), source="codex-cli", automatic=True)
+
+    reloaded = OAuthAccountStore(tmp_path)
+    assert reloaded.get(first.key).enabled is False
+    assert reloaded.get(second.key).enabled is True
+    assert reloaded.dispatch_revision == revision
+    assert len(reloaded.activation_history(first.key)) == 1
+    assert reloaded.activation_history(first.key)[0]["clientIp"] == "::1"
+    await reloaded.delete(first.key)
+    assert reloaded.dispatch_revision == revision + 1
+    assert OAuthAccountStore(tmp_path).activation_history(first.key) == []
+
+
+@pytest.mark.asyncio
+async def test_activation_rollback_and_single_switch_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """单账户联动启停逐个留痕，写入失败时状态、版本和记录一起回滚。"""
+    store = OAuthAccountStore(tmp_path)
+    first = await store.import_credentials(credentials("first", "one"), source="web")
+    second = await store.import_credentials(credentials("second", "two"), source="web")
+    await store.set_dispatch(mode="single", single_account_key=second.key)
+    revision = store.dispatch_revision
+    assert store.activation_history(first.key)[0]["source"] == "dispatch_single"
+
+    def fail_write() -> None:
+        """模拟磁盘不可写。"""
+        raise OSError("写入失败")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_save_registry", fail_write)
+        with pytest.raises(OSError):
+            await store.update(first.key, enabled=True)
+        with pytest.raises(OSError):
+            await store.set_dispatch(mode="multi", enabled_account_keys={first.key, second.key})
+    assert store.dispatch_revision == revision
+    assert store.dispatch_mode == "single" and store.single_account_key == second.key
+    assert store.list() == OAuthAccountStore(tmp_path).list()
+    assert store.activation_history(second.key) == []
+    assert len(store.activation_history(first.key)) == 1
+    await store.update(first.key, enabled=True, expected_revision=revision)
+    assert store.dispatch_revision == revision + 1
+    a, b = store.activation_history(first.key)[0], store.activation_history(second.key)[0]
+    assert a["source"] == b["source"] == "single_switch"
+    assert a["timestamp"] == b["timestamp"]
+    assert (a["before"], a["after"]) == (False, True)
+    assert (b["before"], b["after"]) == (True, False)

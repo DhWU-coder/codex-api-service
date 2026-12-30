@@ -11,6 +11,7 @@ import type {
   LogAccount,
   RequestLogItem,
   RequestStatistics,
+  AccountActivationEvent,
   OAuthAccountsSnapshot,
   OAuthLoginSession
 } from "./types";
@@ -158,6 +159,25 @@ export async function fetchOAuthAccounts(apiKey: string): Promise<OAuthAccountsS
   return (await response.json()) as OAuthAccountsSnapshot;
 }
 
+// 只有用户明确点击单个账号的刷新按钮时，才查询停用账号的额度。
+export async function refreshAccountQuota(apiKey: string, key: string): Promise<OAuthAccountsSnapshot> {
+  const response = await fetch(`/admin/oauth/accounts/${encodeURIComponent(key)}/refresh`, {
+    method: "POST",
+    headers: buildAuthHeaders(apiKey)
+  });
+  if (!response.ok) throw new Error(`额度刷新失败：${await responseErrorMessage(response)}`);
+  return response.json();
+}
+
+// 在详情中展开记录时才查询，避免在后台反复传输客户端地址。
+export async function fetchActivationHistory(apiKey: string, key: string): Promise<AccountActivationEvent[]> {
+  const response = await fetch(`/admin/oauth/accounts/${encodeURIComponent(key)}/activation-history`, {
+    headers: buildAuthHeaders(apiKey)
+  });
+  if (!response.ok) throw new Error(`启停记录读取失败：${await responseErrorMessage(response)}`);
+  return (await response.json()).items;
+}
+
 // 只刷新目标账号的模型，避免同时触发额度查询。
 export async function refreshAccountModels(apiKey: string, key: string): Promise<OAuthAccountsSnapshot> {
   const response = await fetch(`/admin/oauth/accounts/${encodeURIComponent(key)}/models/refresh`, {
@@ -196,12 +216,13 @@ export async function syncOAuthAccounts(apiKey: string): Promise<OAuthAccountsSn
 
 export async function saveOAuthDispatch(
   apiKey: string,
-  policy: { mode: "single"; singleAccountKey: string } | { mode: "multi"; enabledAccountKeys: string[] }
+  policy: { mode: "single"; singleAccountKey: string } | { mode: "multi"; enabledAccountKeys: string[] },
+  dispatchRevision?: number
 ): Promise<OAuthAccountsSnapshot> {
   const response = await fetch("/admin/oauth/dispatch", {
     method: "PUT",
     headers: { "Content-Type": "application/json", ...buildAuthHeaders(apiKey) },
-    body: JSON.stringify(policy)
+    body: JSON.stringify({ ...policy, dispatchRevision })
   });
   if (!response.ok) {
     throw new Error(`账户调度策略保存失败：${await responseErrorMessage(response)}`);

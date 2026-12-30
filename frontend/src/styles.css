@@ -1952,6 +1952,57 @@ th {
   grid-auto-rows: max-content;
 }
 
+/* 详情中按需展开启停记录，长地址可换行，记录较多时独立滚动。 */
+.activation-history > button,
+.quota-refresh-link {
+  padding: 0;
+  border: 0;
+  color: var(--status-ok-text);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.quota-refresh-link:disabled {
+  cursor: default;
+  color: var(--page-muted);
+}
+
+.activation-history > button {
+  display: flex;
+  justify-content: space-between;
+  color: var(--page-title);
+  font-weight: 700;
+}
+
+.activation-history > button span {
+  color: var(--status-ok-text);
+  font-weight: 500;
+}
+
+.activation-history ol,
+.activation-history > span {
+  margin: 0;
+  padding: 0;
+  max-height: 18rem;
+  overflow: auto;
+  color: var(--page-muted);
+  font-size: 13px;
+}
+
+.activation-history li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--panel-divider);
+  overflow-wrap: anywhere;
+}
+
+.activation-history strong {
+  color: var(--page-title);
+}
+
 /* 账号模型按上游顺序排列，拒绝记录与目录标签分开展示。 */
 .account-models .codex-limit-card-head,
 .account-model-summary,

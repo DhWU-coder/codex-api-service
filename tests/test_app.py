@@ -1754,3 +1754,61 @@ async def test_responses_stream_returns_sse_error_when_completed_event_is_missin
     assert "response.completed" in response.text
     assert response.text.rstrip().endswith("data: [DONE]")
     assert requests.json()["items"][0]["status_code"] == 502
+
+
+@pytest.mark.asyncio
+async def test_admin_activation_rejects_old_drafts_and_audits_real_changes(tmp_path: Path) -> None:
+    """旧页面不可覆盖刚停用的账号，审计只信任直连地址并受管理鉴权保护。"""
+    app = create_app(config=make_test_config(tmp_path, api_key="local-test-key"))
+    pool = app.state.oauth_account_pool
+    pool._initialized = True
+    first, second = [
+        await pool.store.import_credentials(
+            CodexCredentials("access", "refresh", 4_102_444_800_000, key), source="web-oauth",
+        ) for key in ("first", "second")
+    ]
+    path = f"/admin/oauth/accounts/{first.key}"
+    history = f"{path}/activation-history"
+    transport = ASGITransport(app=app, client=("192.0.2.1", 54321))
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get(history)).status_code == 401
+            client.headers.update({"Authorization": "Bearer local-test-key", "X-Forwarded-For": "203.0.113.8"})
+            previous = (await client.get("/admin/oauth/accounts")).json()["dispatchRevision"]
+            patch = {"enabled": False, "dispatchRevision": previous}
+            response = (await client.patch(path, json=patch)).raise_for_status()
+            current = response.json()["dispatchRevision"]
+            assert current == previous + 1
+            assert "192.0.2.1" not in response.text
+            draft = {"mode": "multi", "enabledAccountKeys": [first.key, second.key]}
+            for body in (draft, {**draft, "dispatchRevision": previous}, {**draft, "dispatchRevision": True},
+                         {"mode": "single", "singleAccountKey": first.key}):
+                assert (await client.put("/admin/oauth/dispatch", json=body)).status_code == 409
+            for body in ({"enabled": True, "dispatchRevision": previous}, {"enabled": True}, {"enabled": "false"}, {"enabled": None}):
+                assert (await client.patch(path, json=body)).status_code == 409
+            assert pool.store.get(first.key).enabled is False
+            assert pool.store.dispatch_revision == current
+            assert (await client.get(f"/admin/oauth/accounts/{second.key}/activation-history")).json()["items"] == []
+            events = (await client.get(history)).json()["items"]
+            assert len(events) == 1 and events[0]["timestamp"] > 0
+            assert events[0] == {
+                "accountKey": first.key, "timestamp": events[0]["timestamp"], "source": "account_toggle",
+                "before": True, "after": False, "clientIp": "192.0.2.1",
+            }
+            # 用户重新拉取版本并明确选中后，允许正常启用。
+            saved = await client.put("/admin/oauth/dispatch", json={**draft, "dispatchRevision": current})
+            assert saved.status_code == 200 and all(account["enabled"] for account in saved.json()["accounts"])
+            assert (await client.get(history)).json()["items"][0]["source"] == "dispatch_multi"
+            # 两个页面基于同一版本并发保存，只接受先完成的变更，后到者重新读取。
+            revision = saved.json()["dispatchRevision"]
+            results = await asyncio.gather(
+                client.patch(path, json={"enabled": False, "dispatchRevision": revision}),
+                client.put("/admin/oauth/dispatch", json={
+                    "mode": "single", "singleAccountKey": first.key, "dispatchRevision": revision,
+                }),
+            )
+            assert sorted(result.status_code for result in results) == [200, 409]
+            assert pool.store.dispatch_revision == revision + 1
+            assert sum(account.enabled for account in pool.store.list()) == 1
+    finally:
+        await pool.close()
